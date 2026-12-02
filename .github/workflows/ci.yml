@@ -49,7 +49,8 @@ jobs:
       - name: Install focused Scene test dependencies
         run: >-
           python3 -m pip install pytest "numpy>=1.26,<2" "scipy>=1.11"
-          httpx Pillow regex starlette uvicorn ./pylib/robonix-api
+          httpx Pillow regex starlette uvicorn "opencv-python-headless>=4.8,<4.12"
+          ./pylib/robonix-api
       - name: Test Scene logic that needs no service stack
         run: >-
           python3 -m pytest -q
@@ -61,7 +62,15 @@ jobs:
           system/scene/tests/test_identity.py
           system/scene/tests/test_perception_dualmap.py
           system/scene/tests/test_perception_concept_graphs.py
+          system/scene/tests/test_perception_models.py
+          system/scene/tests/test_prepare_dualmap.py
+          system/scene/tests/test_prepare_models.py
+          system/scene/tests/test_build_engines.py
+          system/scene/tests/test_prepare_viewer.py
+          system/scene/tests/test_inference_config.py
           system/scene/tests/test_perception_engines.py::test_yolo_nms_keeps_only_the_best_class_per_anchor
+          system/scene/tests/test_perception_engines.py::test_instance_masks_keep_coefficients_aligned_and_discard_empty_masks
+          system/scene/tests/test_perception_engines.py::test_instance_segmentation_derives_class_count_from_the_prototypes
 
       - name: Test Scene map save and load facade
         env:
@@ -203,12 +212,20 @@ jobs:
       - name: cargo build
         run: cargo build --workspace
 
+      - name: Pilot RTDL controls through Executor
+        run: cargo test -p robonix-pilot planner::tests::rtdl_controls_cross_the_executor_rpc_boundary -- --ignored --exact
+
       # Unit tests: per-crate #[cfg(test)] mods (atlas registry, pilot helpers, …).
       # System tests: robonix-atlas/tests/end_to_end.rs spawns Atlas on an
       # ephemeral port and drives it through the SDK — exercises RegisterNode /
       # DeclareInterface / QueryNodes / NegotiateChannel end-to-end.
       - name: cargo test --workspace --all-targets
         run: cargo test --workspace --all-targets
+
+      - name: Test Keystone and Sentinel across the running services
+        run: |
+          python3 -m pip install "grpcio==1.80.0" "grpcio-tools==1.76.0"
+          bash scripts/test_sentinel_keystone.sh
 
       - name: Webots LaserScan normalization regression
         run: python3 examples/webots/primitives/tiago_lidar/tests/test_scan_normalize.py
