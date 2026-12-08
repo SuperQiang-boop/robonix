@@ -30,7 +30,13 @@ pub(crate) const IN_PROGRESS: &str = "in_progress";
 pub(crate) const DONE: &str = "done";
 pub(crate) const FAILED: &str = "failed";
 pub(crate) const SUPERSEDED: &str = "superseded";
-const STATUSES: [&str; 4] = [IN_PROGRESS, DONE, FAILED, SUPERSEDED];
+/// Accepted but deliberately not executing: the model resumes it later.
+pub(crate) const QUEUED: &str = "queued";
+/// Blocked on an answer only the user can give.
+pub(crate) const WAITING_USER: &str = "waiting_user";
+const STATUSES: [&str; 6] = [IN_PROGRESS, DONE, FAILED, SUPERSEDED, QUEUED, WAITING_USER];
+/// Priorities a task update may set; the board orders open tasks by them.
+const PRIORITIES: [&str; 3] = ["high", "normal", "low"];
 
 /// Names the task a reply creates; Pilot gives it its id.
 const NEW: &str = "new";
@@ -68,10 +74,24 @@ pub(crate) struct Task {
     /// until the model writes one.
     pub goal: String,
     pub success_criterion: String,
-    /// `in_progress`, `done`, `failed` or `superseded`.
+    /// One of `STATUSES`: `in_progress`, `queued`, `waiting_user`, or a
+    /// terminal `done` / `failed` / `superseded`.
     pub status: String,
-    /// Why the model closed the task.
+    /// Why the model closed or parked the task.
     pub status_reason: String,
+    /// The task that must reach a terminal state before this one may dispatch
+    /// trees; empty when independent. Older transcripts have no such field.
+    #[serde(default)]
+    pub after: String,
+    /// `high`, `normal` or `low`; orders the status board, a soft scheduling
+    /// hint the model follows. Older transcripts default to `normal`.
+    #[serde(default = "default_priority")]
+    pub priority: String,
+}
+
+/// The priority a task carries when the model has not set one.
+fn default_priority() -> String {
+    "normal".to_string()
 }
 
 impl UserMessage {
@@ -85,7 +105,15 @@ impl UserMessage {
 }
 
 impl Task {
+    /// Not terminal: the task still exists for the user, whether executing,
+    /// parked in the queue, or waiting for an answer.
     pub(crate) fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), IN_PROGRESS | QUEUED | WAITING_USER)
+    }
+
+    /// Executing now: only these tasks are owed a planning round when idle.
+    /// A queued or waiting task must not pull the model into empty rounds.
+    pub(crate) fn is_runnable_status(&self) -> bool {
         self.status == IN_PROGRESS
     }
 }
@@ -136,6 +164,10 @@ pub(crate) struct TaskUpdate {
     pub success_criterion: Option<String>,
     pub status: Option<String>,
     pub status_reason: Option<String>,
+    /// The task this one must wait for; `Some("")` clears the dependency.
+    pub after: Option<String>,
+    /// `high`, `normal` or `low`.
+    pub priority: Option<String>,
 }
 
 /// The outcome of one step of applying a reply.
@@ -156,16 +188,35 @@ impl Applied {
 }
 
 impl TaskTable {
-    /// The list a transcript recorded.
+    /// The list a transcript recorded. Trees still marked running belong to
+    /// the previous Pilot process; `reconcile_restored` settles them against
+    /// Executor's live snapshot before the next turn plans.
     pub(crate) fn from_record(value: Value) -> Option<Self> {
-        let mut list: Self = serde_json::from_value(value).ok()?;
-        // Nothing reports on the trees of a Pilot that restarted.
-        for tree in &mut list.trees {
-            if tree.state == TREE_RUNNING {
-                tree.state = TREE_LOST.to_string();
+        serde_json::from_value(value).ok()
+    }
+
+    /// Settle restored running trees against Executor's authoritative
+    /// active-plan ids. A still-active plan keeps running (its task stays
+    /// open); an absent one ended while this Pilot was down, so it is reaped
+    /// `lost` — the outcome is unknown, never assumed successful. Returns the
+    /// plan ids that are still active, for the forest to reclaim.
+    pub(crate) fn reconcile_restored(&mut self, active_plan_ids: &[String]) -> Vec<String> {
+        let mut running = Vec::new();
+        let mut ended = Vec::new();
+        for tree in &self.trees {
+            if tree.state != TREE_RUNNING {
+                continue;
+            }
+            if active_plan_ids.iter().any(|id| id == &tree.plan_id) {
+                running.push(tree.plan_id.clone());
+            } else {
+                ended.push(tree.plan_id.clone());
             }
         }
-        Some(list)
+        for plan_id in &ended {
+            self.reap_tree(plan_id, TREE_LOST);
+        }
+        running
     }
 
     fn task(&self, id: &str) -> Option<&Task> {
@@ -185,6 +236,8 @@ impl TaskTable {
             success_criterion: DEFAULT_SUCCESS_CRITERION.to_string(),
             status: IN_PROGRESS.to_string(),
             status_reason: String::new(),
+            after: String::new(),
+            priority: default_priority(),
         });
         id
     }
@@ -406,10 +459,22 @@ impl TaskTable {
                     .to_string()
             }),
             TaskRef::Id(id) => match self.task(id) {
-                Some(task) if task.is_open() => Ok(id.clone()),
-                Some(task) => Err(format!(
+                Some(task) if task.is_runnable_status() && self.dependency_met(task) => {
+                    Ok(id.clone())
+                }
+                Some(task) if task.status == QUEUED => Err(format!(
+                    "`rtdl_parent_task_id` names {id}, which is queued; set its status to in_progress in task_updates to resume it"
+                )),
+                Some(task) if task.status == WAITING_USER => Err(format!(
+                    "`rtdl_parent_task_id` names {id}, which waits for the user's answer"
+                )),
+                Some(task) if !task.is_open() => Err(format!(
                     "`rtdl_parent_task_id` names {id}, which is already {}",
                     task.status
+                )),
+                Some(task) => Err(format!(
+                    "`rtdl_parent_task_id` names {id}, which waits for {} to finish (`after`)",
+                    task.after
                 )),
                 None => Err(format!(
                     "`rtdl_parent_task_id` names {id}, which does not exist; open tasks: {}",
@@ -426,6 +491,57 @@ impl TaskTable {
             description: description.to_string(),
             state: TREE_RUNNING.to_string(),
         });
+        // Dispatching is resuming: a parked task that gets a tree (the model
+        // named it and set it in_progress in the same reply) executes now.
+        if let Some(task) = self.task_mut(task)
+            && task.status != IN_PROGRESS
+        {
+            task.status = IN_PROGRESS.to_string();
+            task.status_reason = String::new();
+        }
+    }
+
+    /// Apply a user's direct control of one task, deterministically and
+    /// without the model. Returns the task's new status, or why the control
+    /// cannot apply. `stop` and `pause` require the task's trees to have been
+    /// cancelled first (the caller does that); `resume` only unparks.
+    pub(crate) fn apply_user_control(
+        &mut self,
+        task_id: &str,
+        action: &str,
+    ) -> Result<String, String> {
+        let task = self
+            .task(task_id)
+            .ok_or_else(|| format!("task {task_id} does not exist; tasks: {}", self.open_ids()))?;
+        if !task.is_open() {
+            return Err(format!("task {task_id} is already {}", task.status));
+        }
+        let running = self.running_trees(task_id);
+        let status = match action {
+            "stop" => SUPERSEDED,
+            "pause" => QUEUED,
+            "resume" => {
+                if task.status == IN_PROGRESS {
+                    return Err(format!("task {task_id} is already in_progress"));
+                }
+                IN_PROGRESS
+            }
+            other => return Err(format!("unknown task control action '{other}'")),
+        };
+        if status != IN_PROGRESS && !running.is_empty() {
+            return Err(format!(
+                "task {task_id} still has running tree(s) {}; cancellation did not complete",
+                running.join(", ")
+            ));
+        }
+        let task = self.task_mut(task_id).expect("checked above");
+        task.status = status.to_string();
+        task.status_reason = match action {
+            "stop" => "stopped by user".to_string(),
+            "pause" => "paused by user".to_string(),
+            _ => String::new(),
+        };
+        Ok(status.to_string())
     }
 
     /// Record how a tree ended (`succeeded`, `failed` or `canceled`) and return
@@ -443,12 +559,31 @@ impl TaskTable {
             .map(|tree| tree.task.as_str())
     }
 
-    /// Whether an open task other than `task` has no tree running: it waits
-    /// for a reply of its own, since a tree serves one task.
+    /// Whether a task other than `task` is owed a planning round: it is
+    /// `in_progress`, its dependency has ended, and no tree of it runs.
+    /// Queued and waiting tasks are deliberately idle and pull no round.
     pub(crate) fn others_runnable(&self, task: &str) -> bool {
         self.tasks
             .iter()
-            .any(|t| t.is_open() && t.id != task && self.running_trees(&t.id).is_empty())
+            .any(|t| t.id != task && self.is_runnable(t))
+    }
+
+    /// A task is owed work when it is `in_progress`, unblocked by its `after`
+    /// dependency, and has no tree running.
+    fn is_runnable(&self, task: &Task) -> bool {
+        task.is_runnable_status()
+            && self.dependency_met(task)
+            && self.running_trees(&task.id).is_empty()
+    }
+
+    /// Whether the task's `after` dependency has reached a terminal state.
+    /// An unknown id blocks nothing: the update validation rejects it, and a
+    /// stale transcript must not wedge the session.
+    fn dependency_met(&self, task: &Task) -> bool {
+        task.after.is_empty()
+            || self
+                .task(&task.after)
+                .is_none_or(|dependency| !dependency.is_open())
     }
 
     pub(crate) fn running_trees(&self, task: &str) -> Vec<&str> {
@@ -469,23 +604,64 @@ impl TaskTable {
         applied: &mut Applied,
     ) {
         for update in updates {
-            let id = match self.tree_owner(&update.task, new_task) {
-                Ok(id) => id,
-                Err(problem) => {
-                    applied
-                        .rejected
-                        .push(problem.replace("`rtdl_parent_task_id`", "a task update"));
-                    continue;
-                }
+            // An update may address any open task, including a parked or
+            // blocked one — resuming and unblocking are updates. Only a tree
+            // dispatch (`tree_owner`) demands a runnable task.
+            let id = match &update.task {
+                TaskRef::New => match new_task {
+                    Some(id) => id.to_string(),
+                    None => {
+                        applied.rejected.push(
+                            "a task update names \"new\" but no message was filed under a new task"
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                },
+                TaskRef::Id(id) => match self.task(id) {
+                    Some(task) if task.is_open() => id.clone(),
+                    Some(task) => {
+                        applied.rejected.push(format!(
+                            "a task update names {id}, which is already {}",
+                            task.status
+                        ));
+                        continue;
+                    }
+                    None => {
+                        applied.rejected.push(format!(
+                            "a task update names {id}, which does not exist; open tasks: {}",
+                            self.open_ids()
+                        ));
+                        continue;
+                    }
+                },
             };
             if let Some(status) = update.status.as_deref()
-                && (status == DONE || status == FAILED)
+                && !self.running_trees(&id).is_empty()
+                && status != IN_PROGRESS
             {
                 let running = self.running_trees(&id);
-                if !running.is_empty() {
+                applied.rejected.push(format!(
+                    "{id} cannot be {status} while its tree(s) {} still run; cancel them first or wait for them to finish",
+                    running.join(", ")
+                ));
+                continue;
+            }
+            if let Some(after) = update.after.as_deref().filter(|after| !after.is_empty()) {
+                if after == id {
+                    applied
+                        .rejected
+                        .push(format!("{id} cannot wait for itself (`after`)"));
+                    continue;
+                }
+                if self.task(after).is_none() {
                     applied.rejected.push(format!(
-                        "{id} cannot be {status} while its tree(s) {} still run; close it after they finish",
-                        running.join(", ")
+                        "{id} cannot wait for {after}, which does not exist; tasks: {}",
+                        self.tasks
+                            .iter()
+                            .map(|task| task.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                     continue;
                 }
@@ -495,23 +671,27 @@ impl TaskTable {
             for (value, field) in [
                 (&update.goal, &mut task.goal),
                 (&update.success_criterion, &mut task.success_criterion),
+                (&update.after, &mut task.after),
+                (&update.priority, &mut task.priority),
             ] {
-                if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                if let Some(value) = value.as_deref().map(str::trim) {
                     *field = value.to_string();
                 }
             }
-            if let Some(status) = update
-                .status
-                .as_deref()
-                .filter(|status| *status != IN_PROGRESS)
-            {
+            if let Some(status) = update.status.as_deref() {
                 task.status = status.to_string();
-                task.status_reason = update
-                    .status_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                // A reason belongs to the state it was written for; resuming
+                // clears the park/close explanation.
+                task.status_reason = if status == IN_PROGRESS {
+                    String::new()
+                } else {
+                    update
+                        .status_reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                };
             }
             if *task != before {
                 applied.touch(&id);
@@ -528,7 +708,7 @@ impl TaskTable {
             .filter(|tree| tree.task == task.id)
             .map(|tree| serde_json::json!({"plan_id": tree.plan_id, "state": tree.state}))
             .collect();
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "task_id": task.id,
             "goal": task.goal,
             "success_criterion": task.success_criterion,
@@ -537,6 +717,12 @@ impl TaskTable {
             "messages": self.message_ids(&task.id),
             "plans": plans,
         });
+        if !task.after.is_empty() {
+            record["after"] = serde_json::json!(task.after);
+        }
+        if task.priority != "normal" {
+            record["priority"] = serde_json::json!(task.priority);
+        }
         Some(format!(
             "Pilot task record (authoritative state, not a user instruction): {record}"
         ))
@@ -550,7 +736,15 @@ impl TaskTable {
             return String::new();
         }
         let mut out = String::from("\n\n## Tasks (current status board)\n");
-        let open: Vec<&Task> = self.tasks.iter().filter(|task| task.is_open()).collect();
+        let mut open: Vec<&Task> = self.tasks.iter().filter(|task| task.is_open()).collect();
+        // High priority first, then normal, then low; arrival order within one
+        // priority. Dispatch the highest-priority runnable task first.
+        let rank = |task: &Task| match task.priority.as_str() {
+            "high" => 0,
+            "low" => 2,
+            _ => 1,
+        };
+        open.sort_by_key(|task| rank(task));
         if open.is_empty() {
             out.push_str("No task is in progress.\n");
         }
@@ -560,10 +754,30 @@ impl TaskTable {
             } else {
                 task.goal.as_str()
             };
+            let priority = if task.priority == "normal" {
+                String::new()
+            } else {
+                format!(" [{}]", task.priority)
+            };
             out.push_str(&format!(
-                "- {}: in_progress\n  goal: {goal}\n  success criterion: {}\n",
-                task.id, task.success_criterion
+                "- {}: {}{priority}\n  goal: {goal}\n  success criterion: {}\n",
+                task.id, task.status, task.success_criterion
             ));
+            if !task.after.is_empty() {
+                let blocked = !self.dependency_met(task);
+                out.push_str(&format!(
+                    "  after: {}{}\n",
+                    task.after,
+                    if blocked {
+                        " (still open; do not dispatch this task's trees yet)"
+                    } else {
+                        " (finished)"
+                    }
+                ));
+            }
+            if task.status != IN_PROGRESS && !task.status_reason.is_empty() {
+                out.push_str(&format!("  reason: {}\n", task.status_reason));
+            }
             out.push_str(&format!(
                 "  messages: {}\n",
                 self.message_ids(&task.id).join(", ")
@@ -730,6 +944,8 @@ pub(crate) fn parse_task_fields(envelope: &Map<String, Value>) -> Result<TaskFie
                         "success_criterion",
                         "status",
                         "status_reason",
+                        "after",
+                        "priority",
                     ],
                 )?;
                 let Some(task) = task_ref(
@@ -739,6 +955,27 @@ pub(crate) fn parse_task_fields(envelope: &Map<String, Value>) -> Result<TaskFie
                 else {
                     bail!("`{field}.task_id` must name a task id or \"new\"");
                 };
+                // `after` names an existing task or null/"" to clear; "new"
+                // would be a self-reference, since one reply makes one task.
+                let after = match task_ref(
+                    item.get("after").unwrap_or(&Value::Null),
+                    &format!("{field}.after"),
+                )? {
+                    None => item.get("after").map(|_| String::new()),
+                    Some(TaskRef::New) => {
+                        bail!("`{field}.after` cannot be \"new\": a task cannot wait for itself")
+                    }
+                    Some(TaskRef::Id(id)) => Some(id),
+                };
+                let priority = string(item.get("priority"), &format!("{field}.priority"))?;
+                if let Some(priority) = &priority
+                    && !PRIORITIES.contains(&priority.as_str())
+                {
+                    bail!(
+                        "`{field}.priority` must be one of {}",
+                        PRIORITIES.join(", ")
+                    );
+                }
                 fields.updates.push(TaskUpdate {
                     task,
                     goal: string(item.get("goal"), &format!("{field}.goal"))?,
@@ -751,6 +988,8 @@ pub(crate) fn parse_task_fields(envelope: &Map<String, Value>) -> Result<TaskFie
                         item.get("status_reason"),
                         &format!("{field}.status_reason"),
                     )?,
+                    after,
+                    priority,
                 });
             }
         }
@@ -775,6 +1014,8 @@ mod tests {
             success_criterion: None,
             status: Some(status.to_string()),
             status_reason: None,
+            after: None,
+            priority: None,
         }
     }
 
@@ -1004,10 +1245,241 @@ mod tests {
         list.answered();
         list.attach_tree("T1", "p1", "tree");
         let mut restored = TaskTable::from_record(serde_json::to_value(&list).unwrap()).unwrap();
+        // Executor no longer lists p1: it ended while this Pilot was down.
+        assert!(restored.reconcile_restored(&[]).is_empty());
         assert_eq!(restored.trees[0].state, TREE_LOST);
         let mut applied = Applied::default();
         restored.apply_updates(&[update("T1", DONE)], None, &mut applied);
         assert!(applied.rejected.is_empty());
+    }
+
+    #[test]
+    fn reconciliation_keeps_active_trees_running_and_reaps_absent_ones() {
+        let mut list = TaskTable::default();
+        list.receive("two jobs");
+        list.answered();
+        list.attach_tree("T1", "p-active", "still going");
+        list.attach_tree("T1", "p-gone", "finished while down");
+        list.attach_tree("T1", "p-old", "already finished");
+        list.reap_tree("p-old", "succeeded");
+        let mut restored = TaskTable::from_record(serde_json::to_value(&list).unwrap()).unwrap();
+        let running = restored.reconcile_restored(&["p-active".to_string()]);
+        assert_eq!(running, ["p-active"]);
+        assert_eq!(restored.trees[0].state, TREE_RUNNING);
+        assert_eq!(restored.trees[1].state, TREE_LOST);
+        assert_eq!(restored.trees[2].state, "succeeded");
+        // The active tree still holds its task open.
+        let mut applied = Applied::default();
+        restored.apply_updates(&[update("T1", DONE)], None, &mut applied);
+        assert_eq!(applied.rejected.len(), 1);
+    }
+
+    #[test]
+    fn parked_tasks_pull_no_rounds_and_resume_via_in_progress() {
+        let mut list = two_tasks();
+        let mut applied = Applied::default();
+        list.apply_updates(
+            &[TaskUpdate {
+                status_reason: Some("after the greeting".into()),
+                ..update("T1", QUEUED)
+            }],
+            None,
+            &mut applied,
+        );
+        assert!(applied.rejected.is_empty());
+        // T1 is parked: only the in_progress T2 is owed a round.
+        assert!(!list.others_runnable("T2"));
+        assert!(list.task("T1").unwrap().is_open());
+        // A queued task's trees are rejected until it resumes.
+        assert!(
+            list.tree_owner(&TaskRef::Id("T1".into()), None)
+                .unwrap_err()
+                .contains("queued")
+        );
+        let board = list.board();
+        assert!(board.contains("- T1: queued"), "{board}");
+        assert!(board.contains("reason: after the greeting"), "{board}");
+        // Resuming clears the park reason and makes it runnable again.
+        list.apply_updates(&[update("T1", IN_PROGRESS)], None, &mut applied);
+        assert!(list.others_runnable("T2"));
+        assert!(list.task("T1").unwrap().status_reason.is_empty());
+        assert!(list.tree_owner(&TaskRef::Id("T1".into()), None).is_ok());
+    }
+
+    #[test]
+    fn waiting_user_parks_until_resumed_and_survives_a_transcript() {
+        let mut list = TaskTable::default();
+        list.receive("which room?");
+        list.answered();
+        let mut applied = Applied::default();
+        list.apply_updates(&[update("T1", WAITING_USER)], None, &mut applied);
+        assert!(!list.others_runnable("T9"));
+        let restored = TaskTable::from_record(serde_json::to_value(&list).unwrap()).unwrap();
+        assert_eq!(restored.tasks[0].status, WAITING_USER);
+        assert_eq!(restored.tasks[0].priority, "normal");
+        assert!(restored.tasks[0].after.is_empty());
+    }
+
+    /// Two tasks: each message starts its own task, as a reply's
+    /// `message_updates` would file them.
+    fn two_tasks() -> TaskTable {
+        let mut list = TaskTable::default();
+        list.receive("first");
+        reply(
+            &mut list,
+            json!({"message_updates": [{"message_id": "m1", "parent_task_id": "new"}]}),
+            None,
+        );
+        list.receive("second");
+        reply(
+            &mut list,
+            json!({"message_updates": [{"message_id": "m2", "parent_task_id": "new"}]}),
+            None,
+        );
+        list
+    }
+
+    #[test]
+    fn after_blocks_trees_until_the_dependency_ends() {
+        let mut list = two_tasks();
+        let mut applied = Applied::default();
+        list.apply_updates(
+            &[TaskUpdate {
+                after: Some("T1".into()),
+                ..update("T2", IN_PROGRESS)
+            }],
+            None,
+            &mut applied,
+        );
+        assert!(applied.rejected.is_empty());
+        // T2 is blocked: no round owed, no tree accepted, board says why.
+        assert!(!list.others_runnable("T1"));
+        assert!(
+            list.tree_owner(&TaskRef::Id("T2".into()), None)
+                .unwrap_err()
+                .contains("after")
+        );
+        assert!(list.board().contains("after: T1 (still open"));
+        // Unknown and self dependencies are rejected; the rest still applies.
+        list.apply_updates(
+            &[
+                TaskUpdate {
+                    after: Some("T9".into()),
+                    ..update("T2", IN_PROGRESS)
+                },
+                TaskUpdate {
+                    after: Some("T2".into()),
+                    ..update("T2", IN_PROGRESS)
+                },
+            ],
+            None,
+            &mut applied,
+        );
+        assert_eq!(applied.rejected.len(), 2);
+        assert_eq!(list.task("T2").unwrap().after, "T1");
+        // T1 ends: T2 unblocks without another update.
+        list.apply_updates(&[update("T1", DONE)], None, &mut applied);
+        assert!(list.others_runnable("T1"));
+        assert!(list.tree_owner(&TaskRef::Id("T2".into()), None).is_ok());
+        // Clearing the dependency is an explicit empty value.
+        list.apply_updates(
+            &[TaskUpdate {
+                after: Some(String::new()),
+                ..update("T2", IN_PROGRESS)
+            }],
+            None,
+            &mut applied,
+        );
+        assert!(list.task("T2").unwrap().after.is_empty());
+    }
+
+    #[test]
+    fn priority_orders_the_board_and_parking_a_running_task_is_rejected() {
+        let mut list = two_tasks();
+        list.attach_tree("T1", "p1", "running work");
+        let mut applied = Applied::default();
+        // A running task cannot park; the priority update in the same item is
+        // rejected with it, and the other item still applies.
+        list.apply_updates(
+            &[
+                update("T1", QUEUED),
+                TaskUpdate {
+                    priority: Some("high".into()),
+                    ..update("T2", IN_PROGRESS)
+                },
+            ],
+            None,
+            &mut applied,
+        );
+        assert_eq!(applied.rejected.len(), 1);
+        assert_eq!(list.task("T1").unwrap().status, IN_PROGRESS);
+        let board = list.board();
+        let high = board.find("- T2: in_progress [high]").unwrap();
+        let low = board.find("- T1: in_progress").unwrap();
+        assert!(high < low, "{board}");
+        assert!(list.record("T2").unwrap().contains(r#""priority":"high""#));
+    }
+
+    #[test]
+    fn user_control_stops_pauses_and_resumes_deterministically() {
+        let mut list = two_tasks();
+        // pause requires the trees to be cancelled first.
+        list.attach_tree("T1", "p1", "running work");
+        assert!(
+            list.apply_user_control("T1", "pause")
+                .unwrap_err()
+                .contains("still has running")
+        );
+        list.reap_tree("p1", "canceled");
+        assert_eq!(list.apply_user_control("T1", "pause").unwrap(), QUEUED);
+        assert_eq!(list.task("T1").unwrap().status_reason, "paused by user");
+        // resume unparks and clears the reason.
+        assert_eq!(
+            list.apply_user_control("T1", "resume").unwrap(),
+            IN_PROGRESS
+        );
+        assert!(list.task("T1").unwrap().status_reason.is_empty());
+        assert!(
+            list.apply_user_control("T1", "resume")
+                .unwrap_err()
+                .contains("already")
+        );
+        // stop closes the task for good.
+        assert_eq!(list.apply_user_control("T1", "stop").unwrap(), SUPERSEDED);
+        assert_eq!(list.task("T1").unwrap().status_reason, "stopped by user");
+        assert!(
+            list.apply_user_control("T1", "resume")
+                .unwrap_err()
+                .contains("superseded")
+        );
+        // Unknown task and action are errors, not panics.
+        assert!(list.apply_user_control("T9", "stop").is_err());
+        assert!(list.apply_user_control("T2", "halt").is_err());
+    }
+
+    #[test]
+    fn after_and_priority_parse_and_validate() {
+        let parsed = fields(json!({"task_updates": [{
+            "task_id": "T2", "after": 1, "priority": "high"
+        }]}))
+        .unwrap();
+        assert_eq!(parsed.updates[0].after.as_deref(), Some("T1"));
+        assert_eq!(parsed.updates[0].priority.as_deref(), Some("high"));
+        assert!(
+            fields(json!({"task_updates": [{"task_id":"T2","after":"new"}]}))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot wait for itself")
+        );
+        assert!(
+            fields(json!({"task_updates": [{"task_id":"T2","priority":"urgent"}]}))
+                .unwrap_err()
+                .to_string()
+                .contains("priority")
+        );
+        // null clears the dependency.
+        let cleared = fields(json!({"task_updates": [{"task_id":"T2","after":null}]})).unwrap();
+        assert_eq!(cleared.updates[0].after.as_deref(), Some(""));
     }
 
     #[test]

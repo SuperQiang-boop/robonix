@@ -124,6 +124,10 @@ struct ActiveTurnInput {
     tx: mpsc::Sender<Task>,
     events: broadcast::Sender<Result<PilotEvent, String>>,
     reply_generation: Arc<AtomicU64>,
+    /// Direct user task controls (stop/pause/resume) for the supervisor to
+    /// apply between rounds; separate from steers so a control never becomes
+    /// a user message the model must interpret.
+    controls: mpsc::Sender<(String, String)>,
 }
 
 /// Give each SubmitTask caller its own view of the active supervisor stream.
@@ -336,6 +340,42 @@ impl PilotServiceImpl {
         )
     }
 
+    /// Apply a user task control while no turn holds the session: cancel the
+    /// task's trees (stop/pause), change its status deterministically, record
+    /// the fact for the model, and archive. The next turn reads the record.
+    async fn apply_idle_task_control(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        action: &str,
+        token: &str,
+    ) -> Result<String, String> {
+        let (history_arc, task_state_arc, transcript_arc, forest_arc) =
+            self.get_or_create_session(session_id).await;
+        let mut history = history_arc.lock().await;
+        let mut tasks = task_state_arc.lock().await;
+        let mut transcript = transcript_arc.lock().await;
+        let mut forest = forest_arc.lock().await;
+        if action != "resume" {
+            let mut executor = build_executor_conn(self.atlas.clone(), &self.provider_id, token)
+                .await
+                .map_err(|error| format!("cannot reach Executor: {error:#}"))?;
+            forest
+                .cancel_task_trees(&mut executor, &mut tasks, &mut history, task_id)
+                .await;
+        }
+        let status = tasks.apply_user_control(task_id, action)?;
+        if let Some(record) = tasks.record(task_id) {
+            history.push(crate::vlm::Message::user(&format!(
+                "{record}\nThe user applied this change directly; do not repeat or undo it."
+            )));
+        }
+        transcript
+            .record(&history, &tasks)
+            .map_err(|error| format!("cannot archive task control: {error}"))?;
+        Ok(format!("task {task_id} is now {status} ({action} by user)"))
+    }
+
     /// Cancel the trees a session left running when no turn is active. A turn
     /// that holds the forest is stopped through its own cancel signal instead.
     async fn kill_idle_trees(&self, session_id: &str, token: &str) -> usize {
@@ -383,6 +423,34 @@ fn task_is_abort_turn(task: &Task) -> bool {
     task_context(task)
         .and_then(|v| v.get("abort_turn").and_then(|x| x.as_bool()))
         .unwrap_or(false)
+}
+
+/// A direct user control of one task: `{"task_control":{"task_id":"T2","action":"stop"}}`.
+/// Returns the task id and action, or why the payload is unusable.
+fn task_control_request(task: &Task) -> Option<Result<(String, String), String>> {
+    let value = task_context(task)?;
+    let control = value.get("task_control")?;
+    Some(parse_task_control(control))
+}
+
+fn parse_task_control(control: &serde_json::Value) -> Result<(String, String), String> {
+    let object = control
+        .as_object()
+        .ok_or("`task_control` must be an object")?;
+    let task_id = object
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("`task_control.task_id` must be a task id")?;
+    let action = object
+        .get("action")
+        .and_then(|v| v.as_str())
+        .ok_or("`task_control.action` must be stop, pause or resume")?;
+    if !matches!(action, "stop" | "pause" | "resume") {
+        return Err(format!("unknown task control action '{action}'"));
+    }
+    Ok((task_id.to_string(), action.to_string()))
 }
 
 fn task_is_steer(task: &Task) -> bool {
@@ -508,11 +576,62 @@ impl RobonixSystemPilot for PilotServiceImpl {
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
 
+        if let Some(control) = task_control_request(&task) {
+            let id = task.session_id.clone();
+            let (tx, rx) = mpsc::channel::<Result<PilotEvent, Status>>(2);
+            let message = match control {
+                Err(problem) => Err(problem),
+                Ok((task_id, action)) => {
+                    // A live turn owns the session locks: hand the control to
+                    // its supervisor, which applies it between rounds and
+                    // broadcasts the resulting task_state to every client.
+                    let live = self.steers.lock().await.get(&id).cloned();
+                    if let Some(existing) = live {
+                        match existing
+                            .controls
+                            .try_send((task_id.clone(), action.clone()))
+                        {
+                            Ok(()) => Ok(format!(
+                                "{action} requested for task {task_id}; the running turn applies it"
+                            )),
+                            Err(_) => Err(format!(
+                                "the running turn stopped before {action} of {task_id} was queued; retry"
+                            )),
+                        }
+                    } else {
+                        self.apply_idle_task_control(
+                            &id,
+                            &task_id,
+                            &action,
+                            &task.auth_session_token,
+                        )
+                        .await
+                    }
+                }
+            };
+            let (state, text) = match message {
+                Ok(text) => (SessionState::Completed as u32, text),
+                Err(problem) => (SessionState::Failed as u32, problem),
+            };
+            let _ = tx
+                .send(Ok(pack(
+                    &id,
+                    PilotStreamBody::Status(SessionStatusEvent {
+                        session_id: id.clone(),
+                        state,
+                        message: text,
+                    }),
+                )))
+                .await;
+            return Ok(Response::new(ReceiverStream::new(rx)));
+        }
+
         // Decide — under a single `steers` lock — whether this task is a mid-task
         // steer for an already-live turn or the start of a new turn. Doing the
         // check and the registration atomically prevents a check-then-insert race
         // where two near-simultaneous submits for one session both start a turn.
         let (steer_tx, steer_rx) = mpsc::channel::<Task>(32);
+        let (control_tx, control_rx) = mpsc::channel::<(String, String)>(32);
         let (candidate_events, _) = broadcast::channel(128);
         let candidate_reply_generation = Arc::new(AtomicU64::new(0));
         let explicit_steer = task_is_steer(&task);
@@ -535,6 +654,7 @@ impl RobonixSystemPilot for PilotServiceImpl {
                             tx: steer_tx.clone(),
                             events: candidate_events.clone(),
                             reply_generation: Arc::clone(&candidate_reply_generation),
+                            controls: control_tx.clone(),
                         },
                     );
                     None
@@ -649,6 +769,7 @@ impl RobonixSystemPilot for PilotServiceImpl {
                 &tx,
                 term_signal,
                 steer_rx,
+                control_rx,
                 plan_seq,
                 &history_budget,
                 &mut transcript,
@@ -663,7 +784,7 @@ impl RobonixSystemPilot for PilotServiceImpl {
             let result = result.and_then(|()| archive_result.map_err(anyhow::Error::from));
             if let Err(e) = result {
                 error!("[pilot] turn error for session '{session_id}': {e:#}");
-                let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                let _ = tx.send(Err(turn_error_status(&e))).await;
             }
 
             term_signals.lock().await.remove(&session_id);
@@ -683,6 +804,26 @@ impl RobonixSystemPilotGetHealth for PilotServiceImpl {
         Ok(Response::new(GetModuleHealthResponse {
             report: Some(pilot_health_report(&self.provider_id)),
         }))
+    }
+}
+
+/// The gRPC status a failed turn reports.
+///
+/// A reply Pilot could not plan from is a condition the caller can act on
+/// (retry, switch model, reword the request), not a Pilot fault. Reporting it
+/// as INTERNAL hides that, so it is reported as FAILED_PRECONDITION instead.
+fn turn_error_status(error: &anyhow::Error) -> tonic::Status {
+    // `{:#}` rather than Display: the tag is the outermost context, and the
+    // caller needs the cause behind it ("truncated JSON response"), not just
+    // "the model did not produce a usable RTDL reply".
+    let message = format!("{error:#}");
+    if error
+        .downcast_ref::<planner::UnusableModelOutput>()
+        .is_some()
+    {
+        tonic::Status::failed_precondition(message)
+    } else {
+        tonic::Status::internal(message)
     }
 }
 
@@ -752,7 +893,8 @@ mod tests {
     use super::{
         EVT_FINAL_TEXT, EVT_STATUS, MODULE_HEALTH_OK, MODULE_HEALTH_SCHEMA_VERSION,
         MODULE_HEALTH_TTL_MS, expected_turn_id, pilot_health_report, strict_expected_turn,
-        subscribe_turn_events, task_is_abort_turn, task_is_steer,
+        subscribe_turn_events, task_control_request, task_is_abort_turn, task_is_steer,
+        turn_error_status,
     };
     use crate::pb::pilot::{PilotEvent, Task};
     use tokio_stream::StreamExt;
@@ -768,6 +910,21 @@ mod tests {
             timestamp_ms: 0,
             auth_session_token: String::new(),
         }
+    }
+
+    /// A model reply Pilot could not plan from is the model's condition, so it
+    /// must reach the client as FAILED_PRECONDITION; anything else stays
+    /// INTERNAL so a real Pilot fault is not disguised as a retryable one.
+    #[test]
+    fn unusable_model_output_is_reported_as_a_precondition() {
+        let rejected =
+            anyhow::anyhow!("truncated JSON response").context(crate::planner::UnusableModelOutput);
+        let status = turn_error_status(&rejected);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("truncated JSON response"));
+
+        let status = turn_error_status(&anyhow::anyhow!("executor transport closed"));
+        assert_eq!(status.code(), tonic::Code::Internal);
     }
 
     #[test]
@@ -787,6 +944,26 @@ mod tests {
         assert!(module.module_key.is_empty());
         assert!(module.source.is_empty());
         assert_eq!(module.received_ts_ns, 0);
+    }
+
+    #[test]
+    fn task_control_payloads_parse_or_explain_themselves() {
+        assert!(task_control_request(&task(r#"{"foo":1}"#)).is_none());
+        assert_eq!(
+            task_control_request(&task(
+                r#"{"task_control":{"task_id":"T2","action":"pause"}}"#
+            ))
+            .unwrap()
+            .unwrap(),
+            ("T2".to_string(), "pause".to_string())
+        );
+        for bad in [
+            r#"{"task_control":"stop"}"#,
+            r#"{"task_control":{"action":"stop"}}"#,
+            r#"{"task_control":{"task_id":"T2","action":"halt"}}"#,
+        ] {
+            assert!(task_control_request(&task(bad)).unwrap().is_err(), "{bad}");
+        }
     }
 
     #[test]

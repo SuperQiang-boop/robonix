@@ -18,6 +18,11 @@ use std::sync::{
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_NODES: usize = 256;
 const MAX_DEPTH: usize = 32;
+// Some models narrate around the envelope despite response_format, before it
+// or after it; tolerate a bounded amount on either side instead of spending a
+// correction round on prose that carries no tree.
+const MAX_PREAMBLE_BYTES: usize = 16 * 1024;
+const MAX_TAIL_BYTES: usize = 16 * 1024;
 
 // Match capabilities/lib/executor/msg/ExecuteStreamInput.msg.
 pub(crate) const EXECUTE_STREAM_START: u32 = 0;
@@ -269,6 +274,10 @@ pub(crate) struct RtdlIncrementalParser {
     string_start: usize,
     /// Whether the preceding string identifies an opaque value.
     args_key: bool,
+    /// Bytes of model narration skipped before the envelope's opening brace.
+    pub(crate) preamble_bytes: usize,
+    /// Bytes of model narration skipped after the envelope's closing brace.
+    pub(crate) tail_bytes: usize,
 }
 
 impl RtdlIncrementalParser {
@@ -300,6 +309,8 @@ impl RtdlIncrementalParser {
             args_depth: None,
             string_start: 0,
             args_key: false,
+            preamble_bytes: 0,
+            tail_bytes: 0,
         }
     }
 
@@ -327,10 +338,30 @@ impl RtdlIncrementalParser {
     /// Buffer strings intact, parsing only at structural boundaries outside string literals.
     fn push_inner(&mut self, delta: &str) -> Result<()> {
         for ch in delta.chars() {
-            ensure!(
-                !self.complete || matches!(ch, ' ' | '\t' | '\r' | '\n'),
-                "invalid JSON tail"
-            );
+            // The envelope is one object, so anything before its opening brace
+            // is narration, not JSON. Skip it rather than fail the round; a
+            // reply that never opens an object still fails at finish.
+            if self.text.is_empty() && ch != '{' {
+                ensure!(
+                    self.preamble_bytes + ch.len_utf8() <= MAX_PREAMBLE_BYTES,
+                    "no JSON object within 16 KiB of model narration"
+                );
+                self.preamble_bytes += ch.len_utf8();
+                continue;
+            }
+            // The envelope has already been validated and consumed, so anything
+            // after its closing brace is narration too, not JSON. A model that
+            // explains itself after the object costs a correction round for
+            // prose that carries no tree, so skip it under the same bound as
+            // the preamble instead of failing the round.
+            if self.complete {
+                ensure!(
+                    self.tail_bytes + ch.len_utf8() <= MAX_TAIL_BYTES,
+                    "no end of model narration within 16 KiB of the JSON envelope"
+                );
+                self.tail_bytes += ch.len_utf8();
+                continue;
+            }
             ensure!(
                 self.text.len() + ch.len_utf8() <= MAX_BYTES,
                 "response exceeds 1 MiB"
@@ -1233,8 +1264,6 @@ mod tests {
     #[test]
     fn invalid_envelope_and_call_fields_never_commit() {
         for raw in [
-            r#"Let me check the scene first.
-{"content":"","rtdl_description":"check","message_updates":[],"rtdl_parent_task_id":"T1","rtdl":{"op":"do","cap":"run"},"task_updates":[]}"#,
             r#"{"content":7,"rtdl":{"op":"do","description":"d","cap":"run","args":{}}}"#,
             r#"{"task_update":[0,1],"rtdl":{}}"#,
             r#"{"task_update":{"goal":[0,1]}}"#,
@@ -1247,6 +1276,103 @@ mod tests {
             assert!(!p.committed());
             assert!(p.take_messages().is_empty());
         }
+    }
+
+    /// Narration before the envelope is skipped, streamed or in one delta, and
+    /// the admitted plan is identical to a clean reply.
+    #[test]
+    fn narration_before_envelope_is_skipped() {
+        let envelope = r#"{"content":"done","rtdl_description":"root","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"root","children":[{"op":"do","cap":"run","args":{}}]}}"#;
+        for preamble in [
+            "Let me check the scene first.\n",
+            "门在场景登记里找到了，但机器人现在距离它约 8 米。\n\n", // i18n-ok: multibyte UTF-8 test fixture
+            "```json\n",
+        ] {
+            let raw = format!("{preamble}{envelope}");
+            let mut p = parser();
+            for ch in raw.chars() {
+                p.push(&ch.to_string()).unwrap();
+            }
+            let (parsed, _) = p.finish().unwrap();
+            assert_eq!(parsed.content, "done");
+            assert_eq!(p.preamble_bytes, preamble.len());
+            assert_nodes(
+                &p,
+                &[(RTDL_SEQUENCE, &[1], "root"), (RTDL_DO, &[], "call run")],
+            );
+            let mut whole = parser();
+            whole.push(&raw).unwrap();
+            whole.finish().unwrap();
+            // op_id comes from a process-wide sequence, so compare shape only.
+            let shape = |plan: &Plan| {
+                plan.nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.node_kind,
+                            n.children.clone(),
+                            n.call.clone(),
+                            n.description.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(shape(&whole.plan), shape(&p.plan));
+        }
+    }
+
+    /// A reply that never opens an object fails, and narration is bounded.
+    #[test]
+    fn narration_without_envelope_fails() {
+        let mut p = parser();
+        p.push("I cannot answer that.").unwrap();
+        assert!(p.finish().is_err());
+        assert!(p.take_messages().is_empty());
+        let mut p = parser();
+        assert!(
+            p.push(&"x".repeat(MAX_PREAMBLE_BYTES + 1)).is_err(),
+            "unbounded narration must fail"
+        );
+    }
+
+    /// Narration after the envelope is skipped like narration before it, so a
+    /// model that explains itself after the object keeps its plan.
+    #[test]
+    fn narration_after_envelope_is_skipped() {
+        let envelope = r#"{"content":"done","rtdl_description":"root","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"root","children":[{"op":"do","cap":"run","args":{}}]}}"#;
+        for tail in [
+            "\nThat plan returns the robot to its start pose.\n",
+            "\n\n门在场景登记里找到了，机器人已回到初始位姿。\n", // i18n-ok: multibyte UTF-8 test fixture
+            "\n```\n",
+            // A second object after the envelope is narration, not a second reply.
+            r#" {"content":"ignored","rtdl":{}}"#,
+        ] {
+            let raw = format!("{envelope}{tail}");
+            let mut p = parser();
+            for ch in raw.chars() {
+                p.push(&ch.to_string()).unwrap();
+            }
+            let (parsed, _) = p.finish().unwrap();
+            assert_eq!(parsed.content, "done", "tail={tail:?}");
+            assert_eq!(p.tail_bytes, tail.len(), "tail={tail:?}");
+            assert_nodes(
+                &p,
+                &[(RTDL_SEQUENCE, &[1], "root"), (RTDL_DO, &[], "call run")],
+            );
+        }
+    }
+
+    /// Trailing narration is bounded, so a reply that never stops talking is
+    /// still rejected rather than buffered forever.
+    #[test]
+    fn trailing_narration_is_bounded() {
+        let mut p = parser();
+        p.push(r#"{"content":"done","rtdl_description":"root","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"root","children":[{"op":"do","cap":"run","args":{}}]}}"#)
+            .unwrap();
+        assert!(
+            p.push(&"x".repeat(MAX_TAIL_BYTES + 1)).is_err(),
+            "unbounded trailing narration must fail"
+        );
     }
 
     /// Escaped field names and deeply nested args obey the same validation and buffering rules.

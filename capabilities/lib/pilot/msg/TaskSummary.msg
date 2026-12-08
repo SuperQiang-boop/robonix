@@ -1,5 +1,5 @@
 # One task of a Pilot session, as TaskStateEvent lists them.
-# status: "in_progress" | "done" | "failed" | "superseded".
+# status: "in_progress" | "queued" | "waiting_user" | "done" | "failed" | "superseded".
 string task_id
 string goal
 string success_criterion
@@ -9,3 +9,7 @@ string status_reason
 string[] message_ids
 # Plan ids of the RTDL trees dispatched for this task, in order.
 string[] plan_ids
+# The task this one waits for before dispatching trees; empty when independent.
+string after
+# "high" | "normal" | "low"; orders the model's scheduling, high first.
+string priority

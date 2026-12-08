@@ -19,6 +19,22 @@ pub(crate) enum SubmissionInterrupt {
     Failed,
 }
 
+/// The reply asked for a capability call another tree is already running.
+///
+/// Pilot refused this before sending anything, so it is a fact about the reply,
+/// not a fault in the Executor stream: the caller can correct the reply and
+/// replan, which a lost stream would not allow.
+#[derive(Debug)]
+pub(crate) struct CallAlreadyInFlight;
+
+impl std::fmt::Display for CallAlreadyInFlight {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("capability call is already in flight")
+    }
+}
+
+impl std::error::Error for CallAlreadyInFlight {}
+
 /// Admission context checked before each streamed node is submitted.
 pub(crate) struct SubmissionGuard<'a> {
     /// Executor selected for the turn.
@@ -116,9 +132,11 @@ impl StreamExecution {
         if message.message_kind == EXECUTE_STREAM_NODE {
             let node = message.node.as_ref().expect("parser NODE");
             if let Some(call) = &node.call {
+                // Nothing has been sent yet: report this as a fact about the
+                // reply so the caller can spend a correction round on it.
                 ensure!(
                     !forbidden.contains(&crate::planner::call_signature(call)),
-                    "capability call is already in flight"
+                    CallAlreadyInFlight
                 );
             }
         }
@@ -306,6 +324,13 @@ mod tests {
         };
         let error = live.send(message.clone(), &forbidden).await.unwrap_err();
         assert_eq!(error.to_string(), "capability call is already in flight");
+        // The planner tells this apart from a lost stream to spend a
+        // correction round instead of ending the turn, so the type must
+        // survive the anyhow chain.
+        assert!(
+            error.downcast_ref::<CallAlreadyInFlight>().is_some(),
+            "the planner keys its replan on this type"
+        );
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

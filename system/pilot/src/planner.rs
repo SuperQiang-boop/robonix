@@ -229,6 +229,44 @@ impl ExecutorConn {
 pub(crate) type CapabilityTarget = (String, String);
 pub(crate) type CapabilityTargetMap = HashMap<String, CapabilityTarget>;
 
+/// The model answered with something Pilot cannot plan from, and the turn has
+/// no correction rounds left. Carried through `anyhow` so the gRPC layer can
+/// report a condition the caller can act on, instead of claiming Pilot itself
+/// failed. The cause is already in the chain as context.
+#[derive(Debug)]
+pub(crate) struct UnusableModelOutput;
+
+impl std::fmt::Display for UnusableModelOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the model did not produce a usable RTDL reply")
+    }
+}
+
+impl std::error::Error for UnusableModelOutput {}
+
+/// Tag a rejected model reply so it reaches the client as its own condition.
+fn unusable_output(error: anyhow::Error) -> anyhow::Error {
+    error.context(UnusableModelOutput)
+}
+
+/// Whether a rejected reply may be corrected in another round.
+///
+/// Cancelling this attempt must release nothing that could still run: only a
+/// dispatched capability call has effects, so operators alone are safe to
+/// abandon even though the stream never reported completion. A call that was
+/// dispatched needs the stream to have ended first, so its results are in.
+fn correction_is_safe(
+    invalid_output: bool,
+    canceled_cleanly: bool,
+    live: &crate::stream_execution::StreamExecution,
+) -> bool {
+    invalid_output
+        && canceled_cleanly
+        && (live.plan.plan_id.is_empty()
+            || !live.plan.nodes.iter().any(|node| node.call.is_some())
+            || (live.complete && !live.transport_failed))
+}
+
 pub(crate) const RTDL_SEQUENCE: u32 = 0;
 pub(crate) const RTDL_PARALLEL: u32 = 1;
 pub(crate) const RTDL_DO: u32 = 2;
@@ -380,6 +418,8 @@ fn task_state_event(tasks: &TaskTable) -> TaskStateEvent {
                 status_reason: task.status_reason.clone(),
                 message_ids: tasks.message_ids(&task.id),
                 plan_ids: tasks.plan_ids(&task.id),
+                after: task.after.clone(),
+                priority: task.priority.clone(),
             })
             .collect(),
     }
@@ -530,6 +570,10 @@ struct TreeMeta {
     steps: Vec<TreeStep>,
     /// Declared repeat limits, keyed by op id, for interpreting terminal states.
     repeat_counts: HashMap<String, u32>,
+    /// A plan reclaimed from a previous Pilot process after a restart. Its
+    /// Execute stream died with that process, so no driver reports on it;
+    /// the supervisor settles it from Executor's active-plan snapshot instead.
+    reclaimed: bool,
 }
 
 struct TreeStep {
@@ -613,6 +657,150 @@ impl SessionForest {
         cancel_forest_plans(executor, &self.trees).await;
         self.kill_pending.extend(targets.iter().cloned());
         targets.len()
+    }
+
+    /// Cancel one task's trees for a direct user control (stop/pause) and
+    /// wait briefly for their drivers to report, taking the completions in,
+    /// so the task's status change is not rejected by a still-running tree.
+    /// A tree that outlives the wait keeps its driver; its `Completion` is
+    /// taken in by the next turn, and the control reports the failure.
+    pub(crate) async fn cancel_task_trees(
+        &mut self,
+        executor: &mut ExecutorConn,
+        tasks: &mut TaskTable,
+        history: &mut Vec<Message>,
+        task_id: &str,
+    ) {
+        let targets: Vec<String> = tasks
+            .running_trees(task_id)
+            .into_iter()
+            .filter(|id| self.trees.contains_key(*id) && !self.kill_pending.contains(*id))
+            .map(str::to_string)
+            .collect();
+        for target in &targets {
+            cancel_one_plan(executor, target).await;
+        }
+        self.kill_pending.extend(targets.iter().cloned());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while !targets.is_empty()
+            && tasks
+                .running_trees(task_id)
+                .iter()
+                .any(|id| targets.contains(&id.to_string()))
+            && tokio::time::Instant::now() < deadline
+        {
+            match tokio::time::timeout_at(deadline, self.interrupt_rx.recv()).await {
+                Ok(Some(event)) => take_idle_interrupt(event, self, tasks, history),
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Ask Executor to cancel one plan, logging the outcome. Shared by the
+/// whole-forest stop and the per-task user control.
+async fn cancel_one_plan(executor: &mut ExecutorConn, target: &str) {
+    let cancel = executor.control_plan(ControlPlanRequest {
+        action: "cancel".to_string(),
+        plan_id: target.to_string(),
+        wait_ms: 5_000,
+        session_token: executor.auth_session_token.clone(),
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(7), cancel).await {
+        Ok(Ok(response)) => {
+            if response.success {
+                info!("[pilot] canceled executor plan {target} on stop");
+            } else {
+                warn!(
+                    "[pilot] cancel executor plan {target} rejected: {}",
+                    response.error
+                );
+            }
+        }
+        Ok(Err(error)) => warn!("[pilot] cancel executor plan {target} failed: {error:#}"),
+        Err(_) => warn!("[pilot] cancel executor plan {target} timed out"),
+    }
+}
+
+/// Take in one tree interrupt with no turn running (an idle user control
+/// cancelled a tree): reap finished trees and keep their results in history,
+/// drop node-state noise. The next turn's supervisor takes in whatever else
+/// the drivers reported.
+fn take_idle_interrupt(
+    event: TreeInterrupt,
+    forest: &mut SessionForest,
+    tasks: &mut TaskTable,
+    history: &mut Vec<Message>,
+) {
+    if let TreeInterrupt::Completion {
+        plan_id,
+        results,
+        any_failed,
+        canceled,
+        ..
+    } = event
+    {
+        forest.trees.remove(&plan_id);
+        forest.kill_pending.remove(&plan_id);
+        for result in &results {
+            if let Some(leaf) = result.leaf_result.as_ref() {
+                feed_results_into_history(
+                    history,
+                    &plan_id,
+                    "cancelled by user control",
+                    std::slice::from_ref(leaf),
+                );
+            }
+        }
+        let ended = if canceled {
+            "canceled"
+        } else if any_failed {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        tasks.reap_tree(&plan_id, ended);
+    }
+}
+
+/// Apply one direct user control inside the supervisor: cancel the task's
+/// trees for stop/pause, wait briefly for their completions, then change the
+/// status deterministically and tell the model the fact. Returns whether a
+/// planning round is due (a resumed task is owed one).
+#[allow(clippy::too_many_arguments)]
+async fn apply_task_control(
+    task_id: &str,
+    action: &str,
+    executor: &mut ExecutorConn,
+    forest: &mut SessionForest,
+    tasks: &mut TaskTable,
+    history: &mut Vec<Message>,
+    session_id: &str,
+    tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
+) -> bool {
+    if action != "resume" {
+        forest
+            .cancel_task_trees(executor, tasks, history, task_id)
+            .await;
+    }
+    match tasks.apply_user_control(task_id, action) {
+        Ok(status) => {
+            info!("[pilot/control] user {action}: task {task_id} is now {status}");
+            if let Some(record) = tasks.record(task_id) {
+                history.push(Message::user(&format!(
+                    "{record}\nThe user applied this change directly; do not repeat or undo it."
+                )));
+            }
+            send_task_state(tx, session_id, tasks).await;
+            action == "resume"
+        }
+        Err(problem) => {
+            warn!("[pilot/control] user {action} of {task_id} rejected: {problem}");
+            history.push(Message::user(&format!(
+                "Pilot harness event: the user's {action} of task {task_id} was not applied: {problem}."
+            )));
+            false
+        }
     }
 }
 
@@ -880,28 +1068,7 @@ async fn cancel_forest_plans(executor: &mut ExecutorConn, forest: &HashMap<Strin
         .map(|(plan_id, _)| plan_id.clone())
         .collect();
     for target in targets {
-        let cancel = executor.control_plan(ControlPlanRequest {
-            action: "cancel".to_string(),
-            plan_id: target.clone(),
-            wait_ms: 5_000,
-            session_token: executor.auth_session_token.clone(),
-        });
-        match tokio::time::timeout(std::time::Duration::from_secs(7), cancel).await {
-            Ok(Ok(response)) => {
-                if response.success {
-                    info!("[pilot] canceled executor plan {target} on stop");
-                } else {
-                    warn!(
-                        "[pilot] cancel executor plan {target} rejected: {}",
-                        response.error
-                    );
-                }
-            }
-            Ok(Err(error)) => {
-                warn!("[pilot] cancel executor plan {target} failed: {error:#}")
-            }
-            Err(_) => warn!("[pilot] cancel executor plan {target} timed out"),
-        }
+        cancel_one_plan(executor, &target).await;
     }
 }
 
@@ -1161,6 +1328,140 @@ async fn fetch_executor_active_snapshot(executor: &mut ExecutorConn) -> (String,
             executor_active_snapshot(None)
         }
     }
+}
+
+/// The plan ids in Executor's authoritative snapshot, or `None` when the
+/// query failed — unknown, never "no plans".
+fn active_plan_ids(plans_json: Option<&str>) -> Option<Vec<String>> {
+    let plans = serde_json::from_str::<serde_json::Value>(plans_json?)
+        .ok()?
+        .get("plans")?
+        .as_array()?
+        .iter()
+        .filter_map(|plan| plan.get("plan_id").and_then(|id| id.as_str()))
+        .map(str::to_string)
+        .collect();
+    Some(plans)
+}
+
+async fn fetch_active_plan_ids(executor: &mut ExecutorConn) -> Option<Vec<String>> {
+    let request = executor.active_plans(ListActivePlansRequest::default());
+    match tokio::time::timeout(Duration::from_secs(2), request).await {
+        Ok(Ok(response)) => {
+            if response.success {
+                active_plan_ids(Some(&response.plans_json))
+            } else {
+                warn!(
+                    "[pilot/forest] Executor active-plan query rejected: {}",
+                    response.error
+                );
+                None
+            }
+        }
+        Ok(Err(error)) => {
+            warn!("[pilot/forest] Executor active-plan query failed: {error}");
+            None
+        }
+        Err(_) => {
+            warn!("[pilot/forest] Executor active-plan query timed out");
+            None
+        }
+    }
+}
+
+/// Settle trees a previous Pilot process left running against Executor's
+/// live snapshot. A still-active plan is reclaimed into the forest without a
+/// driver (its Execute stream died with the old process); an absent one is
+/// reaped `lost`. A failed query settles nothing: absence of evidence is not
+/// evidence of completion. Returns whether the task table changed.
+async fn reconcile_restored_trees(
+    executor: &mut ExecutorConn,
+    forest: &mut SessionForest,
+    tasks: &mut TaskTable,
+    history: &mut Vec<Message>,
+) -> bool {
+    let restored: Vec<(String, String)> = tasks
+        .trees
+        .iter()
+        .filter(|tree| tree.state == "running" && !forest.trees.contains_key(&tree.plan_id))
+        .map(|tree| (tree.plan_id.clone(), tree.description.clone()))
+        .collect();
+    if restored.is_empty() {
+        return false;
+    }
+    let Some(active) = fetch_active_plan_ids(executor).await else {
+        warn!(
+            "[pilot/forest] cannot reconcile {} restored tree(s): Executor snapshot unavailable",
+            restored.len()
+        );
+        return false;
+    };
+    let running = tasks.reconcile_restored(&active);
+    for (plan_id, description) in restored {
+        if running.contains(&plan_id) {
+            info!("[pilot/forest] reclaimed restored plan {plan_id} from Executor");
+            forest.trees.insert(
+                plan_id,
+                TreeMeta {
+                    description,
+                    control_only: false,
+                    call_signatures: HashMap::new(),
+                    steps: Vec::new(),
+                    repeat_counts: HashMap::new(),
+                    reclaimed: true,
+                },
+            );
+        } else {
+            info!("[pilot/forest] restored plan {plan_id} is no longer active; reaped lost");
+            if let Some(owner) = tasks.task_of_tree(&plan_id).map(str::to_string)
+                && let Some(record) = tasks.record(&owner)
+            {
+                history.push(Message::user(&record));
+            }
+        }
+    }
+    true
+}
+
+/// Reap reclaimed trees that left Executor's snapshot: their outcome is
+/// unknown (the stream that would report it died with the previous process),
+/// so they end `lost`, never assumed successful. Returns whether anything
+/// changed, so the supervisor can replan.
+async fn settle_reclaimed_trees(
+    executor: &mut ExecutorConn,
+    forest: &mut SessionForest,
+    tasks: &mut TaskTable,
+    history: &mut Vec<Message>,
+    session_id: &str,
+    tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
+) -> bool {
+    let reclaimed: Vec<String> = forest
+        .trees
+        .iter()
+        .filter(|(_, meta)| meta.reclaimed)
+        .map(|(plan_id, _)| plan_id.clone())
+        .collect();
+    if reclaimed.is_empty() {
+        return false;
+    }
+    let Some(active) = fetch_active_plan_ids(executor).await else {
+        return false;
+    };
+    let mut changed = false;
+    for plan_id in reclaimed {
+        if active.contains(&plan_id) {
+            continue;
+        }
+        forest.trees.remove(&plan_id);
+        let owner = tasks.reap_tree(&plan_id, "lost");
+        info!("[pilot/forest] reclaimed plan {plan_id} left Executor; reaped lost");
+        if let Some(record) = owner.as_deref().and_then(|id| tasks.record(id)) {
+            history.push(Message::user(&record));
+            send_task_state(tx, session_id, tasks).await;
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// Pull every queued mid-task steer into the LLM history as fresh user input.
@@ -1445,6 +1746,7 @@ async fn publish_stream(
                 .filter(|node| node.node_kind == RTDL_REPEAT)
                 .map(|node| (node.op_id.clone(), node.repeat_count))
                 .collect(),
+            reclaimed: false,
         },
     );
     let ended = live.complete || live.output.is_none();
@@ -1474,6 +1776,7 @@ pub async fn run_turn(
     tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
     mut term_signal: watch::Receiver<bool>,
     mut steer_rx: mpsc::Receiver<Task>,
+    mut control_rx: mpsc::Receiver<(String, String)>,
     plan_seq: Arc<AtomicU64>,
     history_budget: &HistoryBudget,
     transcript: &mut Transcript,
@@ -1613,6 +1916,12 @@ pub async fn run_turn(
     while let Ok(event) = forest.interrupt_rx.try_recv() {
         handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await;
     }
+    // A restored session may hold trees the previous process left running.
+    // Settle them against Executor before planning, so the model never sees a
+    // "running" tree that finished while Pilot was down.
+    if reconcile_restored_trees(executor, forest, tasks, history).await {
+        send_task_state(tx, &session_id, tasks).await;
+    }
     let mut should_plan = true;
     let mut catalog_view = CatalogView::default();
     let mut usage_totals = UsageTotals::default();
@@ -1633,6 +1942,24 @@ pub async fn run_turn(
             should_plan |=
                 handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await;
         }
+        // Direct user controls are facts, not requests to the model: apply
+        // them before planning so the round sees the changed task table.
+        while let Ok((task_id, action)) = control_rx.try_recv() {
+            should_plan |= apply_task_control(
+                &task_id,
+                &action,
+                executor,
+                forest,
+                tasks,
+                history,
+                &session_id,
+                tx,
+            )
+            .await;
+        }
+        // A reclaimed tree may have finished during the last planning round.
+        should_plan |=
+            settle_reclaimed_trees(executor, forest, tasks, history, &session_id, tx).await;
         // Archive what the last iteration added, before anything can compact it.
         clock_result!(transcript.record(history, tasks));
         // Check for hard interrupt at the top of every iteration.
@@ -1663,6 +1990,13 @@ pub async fn run_turn(
                     _ = term_signal.changed() => {
                         return_interrupted!(&forest.trees);
                     }
+                    control = control_rx.recv() => {
+                        if let Some((task_id, action)) = control {
+                            should_plan |= apply_task_control(
+                                &task_id, &action, executor, forest, tasks, history, &session_id, tx,
+                            ).await;
+                        }
+                    }
                     steer = steer_rx.recv() => {
                         match steer {
                             Some(task) => {
@@ -1676,12 +2010,28 @@ pub async fn run_turn(
                 }
                 continue;
             }
+            // A reclaimed tree has no driver to report its end; poll Executor
+            // for it while waiting, so its completion still replans the turn.
+            let reclaimed_poll = async {
+                if forest.trees.values().any(|meta| meta.reclaimed) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             // A plan of an open task is running: block until a tree reports,
             // a steer arrives, or a cancel.
             tokio::select! {
                 biased;
                 _ = term_signal.changed() => {
                     return_interrupted!(&forest.trees);
+                }
+                control = control_rx.recv() => {
+                    if let Some((task_id, action)) = control {
+                        should_plan |= apply_task_control(
+                            &task_id, &action, executor, forest, tasks, history, &session_id, tx,
+                        ).await;
+                    }
                 }
                 steer = steer_rx.recv() => {
                     if let Some(task) = steer
@@ -1699,6 +2049,11 @@ pub async fn run_turn(
                     {
                         should_plan = true;
                     }
+                }
+                () = reclaimed_poll => {
+                    should_plan |= settle_reclaimed_trees(
+                        executor, forest, tasks, history, &session_id, tx,
+                    ).await;
                 }
             }
             continue;
@@ -1963,6 +2318,21 @@ pub async fn run_turn(
                                 ).await);
                             }
                             match submission {
+                                // A call another tree is already running was refused
+                                // before anything reached Executor, so the reply is
+                                // what is wrong, not the stream. Correct it instead of
+                                // marking the stream lost, which would skip the
+                                // correction round and end the turn.
+                                Err(error)
+                                    if error
+                                        .downcast_ref::<crate::stream_execution::CallAlreadyInFlight>()
+                                        .is_some() =>
+                                {
+                                    warn!("[pilot/rtdl] rejected reply: {error:#}");
+                                    invalid_output = true;
+                                    stream_error = Some(error);
+                                    break;
+                                }
                                 Err(error) => { live.transport_failed = true; stream_error = Some(error); break; }
                                 Ok(Some(crate::stream_execution::SubmissionInterrupt::Failed)) => {
                                     execution_failed = true; break;
@@ -1977,7 +2347,18 @@ pub async fn run_turn(
                             }
                         }
                         Some(Ok(VlmStreamItem::ReasoningDelta(delta))) => reasoning_bytes += delta.len(),
-                        Some(Ok(VlmStreamItem::ToolCall(call))) => { invalid_output = true; stream_error = Some(anyhow::anyhow!("tool_calls in RTDL mode: {}", call.function.name)); break; }
+                        // Pilot sends no `tools` (see chat_stream's empty tool list), so
+                        // this call cannot be one it offered: either the model invented
+                        // it or a gateway injected its own agent's tooling. It carries no
+                        // RTDL, so drop it and keep reading the reply rather than spending
+                        // a correction round on a channel Pilot never opened.
+                        Some(Ok(VlmStreamItem::ToolCall(call))) => warn!(
+                            "[pilot/rtdl] ignored unexpected tool call '{}' (id={:?}, {} byte(s) of arguments); \
+                             this request declared no tools",
+                            call.function.name,
+                            call.id,
+                            call.function.arguments.len()
+                        ),
                         Some(Ok(VlmStreamItem::Usage(usage))) => info!(
                             "[pilot/prompt] {}",
                             usage_totals.record(round, cache_epoch, &usage)
@@ -2027,6 +2408,18 @@ pub async fn run_turn(
                 return Err(error);
             }
             debug!("[pilot/rtdl/raw] raw_content={}", parser.text());
+            if parser.preamble_bytes > 0 {
+                warn!(
+                    "[pilot/rtdl] skipped {} byte(s) of model narration before the JSON envelope",
+                    parser.preamble_bytes
+                );
+            }
+            if parser.tail_bytes > 0 {
+                warn!(
+                    "[pilot/rtdl] skipped {} byte(s) of model narration after the JSON envelope",
+                    parser.tail_bytes
+                );
+            }
             let parsed = parser.finish().inspect_err(|_| invalid_output = true)?;
             if let Some(op) = &parsed.1
                 && let Some(problem) = meta_op_problem(op, &forest.trees, &forest.kill_pending)
@@ -2045,9 +2438,7 @@ pub async fn run_turn(
             Ok(parsed) => parsed,
             Err(error) => {
                 let cleanup = live.cancel(executor).await;
-                let retry = invalid_output
-                    && cleanup.is_ok()
-                    && (live.plan.plan_id.is_empty() || (live.complete && !live.transport_failed))
+                let retry = correction_is_safe(invalid_output, cleanup.is_ok(), &live)
                     && output_retries < 2
                     && requests < max_rounds;
                 publish_stream(live, forest, history, tx, &session_id).await;
@@ -2069,6 +2460,13 @@ pub async fn run_turn(
                 history.push(Message::user(&format!(
                     "Pilot RTDL generation failed: {error:#}. The turn ended; consult recorded execution results before continuing."
                 )));
+                // A reply Pilot could not plan from is the model's condition,
+                // not a Pilot fault: tag it so the client is told which.
+                let error = if invalid_output {
+                    unusable_output(error)
+                } else {
+                    error
+                };
                 if let Err(cancel_error) = cleanup {
                     return Err(
                         error.context(format!("plan cancellation failed: {cancel_error:#}"))
@@ -2356,7 +2754,7 @@ Plan control is the entire rtdl value, never a nested node or capability: cancel
 Tasks (ids from the status board):
 - message_updates: [], or refile a new message: [{"message_id":"m7","parent_task_id":"new"|"T1"}].
 - rtdl_parent_task_id: the task the tree in rtdl serves, "new", or null with no tree.
-- task_updates: [{"task_id":"T1","goal":"..","success_criterion":"..","status":"in_progress"|"done"|"failed"|"superseded","status_reason":".."}]; a task with a running plan cannot close.
+- task_updates: [{"task_id":"T1","goal":"..","success_criterion":"..","status":"in_progress"|"queued"|"waiting_user"|"done"|"failed"|"superseded","status_reason":"..","after":"T0","priority":"high"|"normal"|"low"}]; a task with a running plan cannot close.
 
 Resolve a named room through current Scene regions before navigation; never use a remembered grasp or observation pose as a room goal. A navigation SUCCEEDED result proves only the resolved requested destination; a zero-distance result does not prove that the robot moved. Never call a skill's cancel capability; Executor propagates RTDL cancellation.
 
@@ -2803,6 +3201,14 @@ changes it. Close a task as `done` when its success criterion is verified,
 (cancel its plans separately if they must stop). Close a task only after its
 plans have ended, never in the reply that dispatches its tree.
 
+Beyond `in_progress`, a task may be parked: `queued` when the user asked to do
+it later or a higher-priority task should run first, `waiting_user` when only
+the user's answer can unblock it. Parked tasks pull no planning rounds; resume
+one by setting it `in_progress` (a queued task's trees are rejected until you
+do). Set `after` to make a task wait for another task to finish, and `priority`
+(`high`/`normal`/`low`) to say which runnable task deserves steps first; the
+status board lists open tasks in that order.
+
 An empty RTDL sequence alone does not prove completion; it may also mean waiting
 for a running plan. Concretely:
 
@@ -2951,6 +3357,7 @@ mod tests {
                             call_signatures: HashMap::new(),
                             steps: Vec::new(),
                             repeat_counts: HashMap::new(),
+                            reclaimed: false,
                         },
                     );
                     let task = Task {
@@ -2965,6 +3372,7 @@ mod tests {
                     let (events, _events_rx) = mpsc::channel(8);
                     let (_stop, stop_rx) = watch::channel(false);
                     let (_steers, steer_rx) = mpsc::channel(1);
+                    let (_controls, control_rx) = mpsc::channel(1);
                     mode(1);
                     let result = tokio::time::timeout(
                         Duration::from_secs(5),
@@ -2980,6 +3388,7 @@ mod tests {
                             &events,
                             stop_rx,
                             steer_rx,
+                            control_rx,
                             Arc::new(AtomicU64::new(0)),
                             &HistoryBudget::new(None, "unavailable"),
                             &mut transcript,
@@ -3004,8 +3413,8 @@ mod tests {
         RTDL_PROTOCOL_REMINDER, RTDL_REPEAT, RTDL_SEQUENCE, RUN_TAG, TaskTable, TreeMeta, TreeStep,
         UsageTotals, append_request_context, append_steer, assemble_planning_messages,
         build_capability_target_map, build_display_capabilities, build_forest_block,
-        configured_vlm_idle_timeout, executor_active_snapshot, feed_results_into_history,
-        format_plan_summary, invalid_cancel_target, is_control_only,
+        configured_vlm_idle_timeout, correction_is_safe, executor_active_snapshot,
+        feed_results_into_history, format_plan_summary, invalid_cancel_target, is_control_only,
         is_legacy_plan_control_contract, is_terminal_executor_state, parse_meta_plan_op,
         record_dispatched_plan, repeat_result_message, rtdl_node_kind_name, rtdl_state_name,
         should_replan_after_plan_done, skip_memory_prefetch, task_is_session_end,
@@ -3052,6 +3461,85 @@ mod tests {
             call.call_id = format!("{}:{index}", plan.plan_id);
         }
         Ok(plan)
+    }
+
+    /// A reply refused because another tree already runs that call is worth a
+    /// correction round: nothing was dispatched, so abandoning it releases
+    /// nothing. A dispatched call still needs the stream to end first, or the
+    /// correction would race work that is already running.
+    #[test]
+    fn a_refused_reply_is_correctable_only_before_any_call_dispatches() {
+        let call = CapabilityCall {
+            provider_id: "navigation".into(),
+            contract_id: "navigate".into(),
+            args_json: r#"{"x":1}"#.into(),
+            ..Default::default()
+        };
+        let live = |plan: Plan, complete: bool, transport_failed: bool| {
+            let mut live = crate::stream_execution::StreamExecution::default();
+            live.plan = plan;
+            live.complete = complete;
+            live.transport_failed = transport_failed;
+            live
+        };
+        let operator_only = Plan {
+            plan_id: "p".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_SEQUENCE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dispatched = Plan {
+            plan_id: "p".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_DO,
+                call: Some(call),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Refused before any call was dispatched: correctable even though the
+        // stream never reported completion.
+        assert!(correction_is_safe(
+            true,
+            true,
+            &live(operator_only, false, false)
+        ));
+        assert!(correction_is_safe(
+            true,
+            true,
+            &live(Plan::default(), false, false)
+        ));
+
+        // A dispatched call may still be running: wait for its stream to end.
+        assert!(!correction_is_safe(
+            true,
+            true,
+            &live(dispatched.clone(), false, false)
+        ));
+        assert!(correction_is_safe(
+            true,
+            true,
+            &live(dispatched.clone(), true, false)
+        ));
+        assert!(
+            !correction_is_safe(true, true, &live(dispatched, true, true)),
+            "a lost stream leaves results unknown"
+        );
+
+        // Nothing corrects output that was not rejected, or a failed cancel.
+        assert!(!correction_is_safe(
+            false,
+            true,
+            &live(Plan::default(), false, false)
+        ));
+        assert!(!correction_is_safe(
+            true,
+            false,
+            &live(Plan::default(), false, false)
+        ));
     }
 
     #[test]
@@ -3468,6 +3956,7 @@ mod tests {
                         capability: capability.into(),
                     }],
                     repeat_counts: HashMap::new(),
+                    reclaimed: false,
                 },
             );
         }
@@ -3531,6 +4020,7 @@ mod tests {
                     },
                 ],
                 repeat_counts: HashMap::new(),
+                reclaimed: false,
             },
         );
         let prompt = build_forest_block(&forest, &HashSet::new(), &TaskTable::default());
@@ -3723,6 +4213,14 @@ mod tests {
                     };
                     let event = format!("data: {}\n\n", json!({"choices":[{"delta":{"content":content}}]}));
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                    // The recovery reply also carries a tool call Pilot never
+                    // offered (an injected gateway agent, or a model inventing
+                    // one). It must be dropped, not end the turn: the reply's
+                    // own envelope is what the plan comes from.
+                    if index == 1 {
+                        let injected = format!("data: {}\n\n", json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"cmd\":\"ls\"}"}}]}}]}));
+                        socket.write_all(format!("{:x}\r\n{}\r\n",injected.len(),injected).as_bytes()).await.unwrap();
+                    }
                     socket.write_all(format!("{:x}\r\n{}\r\n",event.len(),event).as_bytes()).await.unwrap();
                     if index == 0 { std::future::pending::<()>().await; }
                     let end = "data: [DONE]\n\n";
@@ -3756,6 +4254,7 @@ mod tests {
         let mut transcript = crate::transcript::Transcript::new(&task.session_id, &history, &tasks);
         let (_term, term) = tokio::sync::watch::channel(false);
         let (_steer, steer) = tokio::sync::mpsc::channel(4);
+        let (_control, control) = tokio::sync::mpsc::channel(4);
         let (tx, mut events) = tokio::sync::mpsc::channel(128);
         let result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -3771,6 +4270,7 @@ mod tests {
                 &tx,
                 term,
                 steer,
+                control,
                 std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 &HistoryBudget::new(None, "test"),
                 &mut transcript,
@@ -3852,6 +4352,7 @@ mod tests {
                     call_signatures: super::plan_call_signatures(&plan),
                     steps: Vec::new(),
                     repeat_counts: HashMap::new(),
+                    reclaimed: false,
                 },
             );
             let signature = super::call_signature(&call);
@@ -3980,6 +4481,7 @@ mod tests {
                 call_signatures: HashMap::new(),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                reclaimed: false,
             };
             forest.trees.insert("failed".into(), meta());
             let mut tasks = TaskTable::default();
@@ -4170,6 +4672,7 @@ mod tests {
                 call_signatures: HashMap::new(),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                reclaimed: false,
             },
         );
         let targets = vec!["7".to_string()];
@@ -4787,6 +5290,188 @@ mod tests {
             serde_json::to_value(&first).unwrap(),
             serde_json::to_value(&second[..first.len()]).unwrap(),
         );
+    }
+
+    /// Restart reconciliation: a fake Executor snapshot settles restored trees.
+    mod restart_reconciliation {
+        use super::*;
+        use crate::pb::contracts::robonix_system_executor_list_active_plans_server::{
+            RobonixSystemExecutorListActivePlans, RobonixSystemExecutorListActivePlansServer,
+        };
+        use crate::pb::executor::{ListActivePlansRequest, ListActivePlansResponse};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        /// Serves a mutable active-plan id list so a test can watch a reclaimed
+        /// plan leave Executor between polls.
+        struct ActivePlans(Arc<Mutex<Vec<String>>>);
+
+        #[tonic::async_trait]
+        impl RobonixSystemExecutorListActivePlans for ActivePlans {
+            async fn list_active_plans(
+                &self,
+                _request: tonic::Request<ListActivePlansRequest>,
+            ) -> Result<tonic::Response<ListActivePlansResponse>, tonic::Status> {
+                let ids = self.0.lock().await;
+                let plans: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| json!({"plan_id": id, "ops": []}))
+                    .collect();
+                Ok(tonic::Response::new(ListActivePlansResponse {
+                    success: true,
+                    plans_json: json!({"count": plans.len(), "plans": plans}).to_string(),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        async fn executor_serving(
+            ids: Arc<Mutex<Vec<String>>>,
+        ) -> (super::super::ExecutorConn, tokio::task::JoinHandle<()>) {
+            use crate::channel::test_support::{
+                declare_executor, executor_conn, executor_registry,
+            };
+            use crate::pb::executor::SystemExecutorListActivePlans;
+            let registry = executor_registry().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            declare_executor::<SystemExecutorListActivePlans>(&registry, &address.to_string())
+                .await;
+            let incoming = futures_util::stream::unfold(listener, |listener| async {
+                let stream = listener.accept().await.map(|(stream, _)| stream);
+                Some((stream, listener))
+            });
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(atlas_pb::atlas_server::AtlasServer::new(
+                        robonix_atlas::service::AtlasService::new(registry),
+                    ))
+                    .add_service(RobonixSystemExecutorListActivePlansServer::new(
+                        ActivePlans(ids),
+                    ))
+                    .serve_with_incoming(incoming)
+                    .await
+                    .unwrap();
+            });
+            let atlas = super::super::AtlasClient::connect(format!("http://{address}"))
+                .await
+                .unwrap();
+            let executor = executor_conn(atlas, "executor", "").await;
+            (executor, server)
+        }
+
+        fn restored_tasks() -> TaskTable {
+            let mut tasks = TaskTable::default();
+            tasks.receive("two jobs");
+            tasks.answered();
+            tasks.attach_tree("T1", "p-active", "still going");
+            tasks.attach_tree("T1", "p-gone", "finished while down");
+            tasks
+        }
+
+        #[tokio::test]
+        async fn restored_trees_are_reclaimed_or_reaped_from_the_snapshot() {
+            let ids = Arc::new(Mutex::new(vec!["p-active".to_string()]));
+            let (mut executor, server) = executor_serving(Arc::clone(&ids)).await;
+            let mut tasks = restored_tasks();
+            let mut forest = super::super::SessionForest::default();
+            let mut history = Vec::new();
+            assert!(
+                super::super::reconcile_restored_trees(
+                    &mut executor,
+                    &mut forest,
+                    &mut tasks,
+                    &mut history
+                )
+                .await
+            );
+            // The active plan is reclaimed without a driver; the absent one is lost.
+            assert!(forest.trees.get("p-active").unwrap().reclaimed);
+            assert!(!forest.trees.contains_key("p-gone"));
+            assert_eq!(tasks.trees[0].state, "running");
+            assert_eq!(tasks.trees[1].state, "lost");
+            assert!(
+                history.iter().any(|message| message
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("p-gone"))
+            );
+            // A second reconcile is a no-op: nothing is restored anymore.
+            assert!(
+                !super::super::reconcile_restored_trees(
+                    &mut executor,
+                    &mut forest,
+                    &mut tasks,
+                    &mut history
+                )
+                .await
+            );
+            // The reclaimed plan leaves Executor: settling reaps it and replans.
+            ids.lock().await.clear();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            assert!(
+                super::super::settle_reclaimed_trees(
+                    &mut executor,
+                    &mut forest,
+                    &mut tasks,
+                    &mut history,
+                    "s",
+                    &tx
+                )
+                .await
+            );
+            assert!(forest.trees.is_empty());
+            assert_eq!(tasks.trees[0].state, "lost");
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_executor_settles_nothing() {
+            // An Atlas that knows no Executor provider: the snapshot query fails,
+            // which must settle nothing.
+            use crate::channel::test_support::executor_registry;
+            let registry = executor_registry().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let incoming = futures_util::stream::unfold(listener, |listener| async {
+                let stream = listener.accept().await.map(|(stream, _)| stream);
+                Some((stream, listener))
+            });
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(atlas_pb::atlas_server::AtlasServer::new(
+                        robonix_atlas::service::AtlasService::new(registry),
+                    ))
+                    .serve_with_incoming(incoming),
+            );
+            let mut executor = super::super::ExecutorConn {
+                atlas: super::super::AtlasClient::connect(format!("http://{address}"))
+                    .await
+                    .unwrap(),
+                consumer_id: "pilot".into(),
+                provider_id: "executor".into(),
+                registration_id: String::new(),
+                auth_session_token: String::new(),
+                channels: Default::default(),
+            };
+            let mut tasks = restored_tasks();
+            let mut forest = super::super::SessionForest::default();
+            let mut history = Vec::new();
+            assert!(
+                !super::super::reconcile_restored_trees(
+                    &mut executor,
+                    &mut forest,
+                    &mut tasks,
+                    &mut history
+                )
+                .await
+            );
+            // Unknown Executor state must not reap anything.
+            assert!(forest.trees.is_empty());
+            assert!(tasks.trees.iter().all(|tree| tree.state == "running"));
+            server.abort();
+        }
     }
 
     /// Empty context adds no turn; a trailing assistant requires a user continuation.
