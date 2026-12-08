@@ -38,6 +38,12 @@ enum Completion {
     Verified(usize, bool),
 }
 
+/// Process-unique ticket for one resource claim, so releases match acquisitions.
+fn resource_ticket() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Own one plan's scheduling state and tasks until all work has been drained.
 pub(crate) struct PlanScheduler {
     /// Validated plan input and the closure state of its operators.
@@ -326,9 +332,103 @@ impl PlanScheduler {
                             capability_execution::NodeExecution {
                                 failed: true,
                                 verifier: None,
+                                claim: None,
                             },
                         );
                     }
+                    // Exclusive resources serialize calls across plans: queue
+                    // before any dispatch side effect while the key is busy.
+                    let keys = executor.resources.keys_for(&call.provider_id);
+                    let claim = if keys.is_empty() {
+                        None
+                    } else {
+                        if let Some(holder) = executor.resources.blocking_plan(&keys).await {
+                            executor
+                                .runtime
+                                .record_op_waiting(&ctx.plan_id, &ctx.op_id, &holder)
+                                .await;
+                            let _ = tx
+                                .send(Ok(rtdl_events::node_state(
+                                    &ctx,
+                                    State::Pending as u32,
+                                    format!("waiting for exclusive resource held by plan {holder}"),
+                                    None,
+                                )))
+                                .await;
+                        }
+                        let runtime = executor.runtime.clone();
+                        let plan_id = ctx.plan_id.clone();
+                        let acquired = executor
+                            .resources
+                            .acquire(keys, resource_ticket(), &ctx.plan_id, || {
+                                let runtime = runtime.clone();
+                                let plan_id = plan_id.clone();
+                                Box::pin(async move { runtime.is_cancelled(&plan_id).await })
+                            })
+                            .await;
+                        executor
+                            .runtime
+                            .clear_op_waiting(&ctx.plan_id, &ctx.op_id)
+                            .await;
+                        match acquired {
+                            Ok(claim) => Some(claim),
+                            Err(crate::resource_arbiter::AcquireError::Cancelled) => {
+                                executor
+                                    .runtime
+                                    .record_op_state(
+                                        &ctx.plan_id,
+                                        &ctx.op_id,
+                                        State::Canceled as u32,
+                                    )
+                                    .await;
+                                let _ = tx
+                                    .send(Ok(rtdl_events::node_state(
+                                        &ctx,
+                                        State::Canceled as u32,
+                                        "canceled while queued for a resource".into(),
+                                        None,
+                                    )))
+                                    .await;
+                                return Completion::Call(
+                                    index,
+                                    capability_execution::NodeExecution {
+                                        failed: true,
+                                        verifier: None,
+                                        claim: None,
+                                    },
+                                );
+                            }
+                            Err(crate::resource_arbiter::AcquireError::Timeout(holder)) => {
+                                let detail = format!(
+                                    "timed out waiting for exclusive resource held by plan {holder}"
+                                );
+                                executor
+                                    .runtime
+                                    .record_op_state(
+                                        &ctx.plan_id,
+                                        &ctx.op_id,
+                                        State::Timeout as u32,
+                                    )
+                                    .await;
+                                let _ = tx
+                                    .send(Ok(rtdl_events::node_state(
+                                        &ctx,
+                                        State::Timeout as u32,
+                                        detail,
+                                        None,
+                                    )))
+                                    .await;
+                                return Completion::Call(
+                                    index,
+                                    capability_execution::NodeExecution {
+                                        failed: true,
+                                        verifier: None,
+                                        claim: None,
+                                    },
+                                );
+                            }
+                        }
+                    };
                     let mut call = call;
                     let args: serde_json::Value =
                         serde_json::from_str(&call.args_json).expect("validated args");
@@ -348,19 +448,24 @@ impl PlanScheduler {
                                 &executor.runtime,
                             )
                             .await;
+                            if let Some(claim) = claim {
+                                claim.release().await;
+                            }
                             return Completion::Call(
                                 index,
                                 capability_execution::NodeExecution {
                                     failed: true,
                                     verifier: None,
+                                    claim: None,
                                 },
                             );
                         }
                     }
-                    let result = capability_execution::execute_call(
+                    let mut result = capability_execution::execute_call(
                         &call, &bind, ctx, tx, executor, &identity,
                     )
                     .await;
+                    result.claim = claim;
                     Completion::Call(index, result)
                 });
             } else {
@@ -493,8 +598,15 @@ impl PlanScheduler {
                         Some(Ok(Completion::Call(index, outcome))) => {
                             self.execution[index].immediate = Some(outcome.failed);
                             if let Some(verifier) = outcome.verifier {
-                                self.tasks.spawn(async move { Completion::Verified(index, capability_execution::wait_for_verifier(verifier).await) });
+                                // The resource stays occupied through verification.
+                                let claim = outcome.claim;
+                                self.tasks.spawn(async move {
+                                    let failed = capability_execution::wait_for_verifier(verifier).await;
+                                    if let Some(claim) = claim { claim.release().await; }
+                                    Completion::Verified(index, failed)
+                                });
                             } else {
+                                if let Some(claim) = outcome.claim { claim.release().await; }
                                 self.execution[index].final_failed = Some(outcome.failed);
                             }
                         }
@@ -640,6 +752,7 @@ mod scheduling_tests {
                 crate::sentinel_runtime::SentinelRuntime::for_test(),
                 required,
                 Arc::new(VerificationPolicy::new(false, vec![])),
+                Default::default(),
             );
             let plan = Plan {
                 plan_id: "protected".into(),
@@ -775,6 +888,7 @@ mod scheduling_tests {
             policy.clone(),
             true,
             Arc::new(VerificationPolicy::new(false, vec![])),
+            Default::default(),
         );
         let sentinel = SentinelServiceImpl::new(atlas, policy);
         let plan = Plan {
@@ -845,6 +959,7 @@ mod scheduling_tests {
             sentinel,
             false,
             Arc::new(VerificationPolicy::new(false, vec![])),
+            Default::default(),
         );
         executor
             .runtime
@@ -996,6 +1111,7 @@ mod scheduling_tests {
                         verifier_args: serde_json::json!({}),
                     }],
                 )),
+                Default::default(),
             );
             let addr = std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
@@ -1213,6 +1329,7 @@ mod scheduling_tests {
                     verifier_args: serde_json::json!({}),
                 }],
             )),
+            Default::default(),
         );
         let plan = Plan {
             plan_id: "overlap-plan".into(),
@@ -1284,6 +1401,129 @@ mod scheduling_tests {
         assert!(states.contains(&(2, RtdlNodeStateEnum::Succeeded as u32)));
         assert_eq!(states.last(), Some(&(0, RtdlNodeStateEnum::Failed as u32)));
         assert_eq!(plan_failed, Some(true));
+        atlas_server.abort();
+    }
+
+    /// Two plans declaring the same resource key run their calls one at a
+    /// time; the queued call reports who holds the resource, and a queue
+    /// timeout fails only the waiting node.
+    #[tokio::test]
+    async fn shared_resource_serializes_plans_and_timeout_fails_the_waiter() {
+        use crate::config::{ResourceRule, ResourcesConfig};
+        let atlas_addr = reserve_address();
+        let atlas_server =
+            tokio::spawn(serve_atlas(Arc::new(AtlasRegistry::default()), atlas_addr));
+        let atlas = AtlasClient::connect_with_retry(
+            format!("http://{atlas_addr}"),
+            50,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let service = ExecutorServiceImpl::new(
+            atlas,
+            "executor".into(),
+            crate::sentinel_runtime::SentinelRuntime::for_test(),
+            false,
+            Arc::new(VerificationPolicy::new(false, vec![])),
+            ResourcesConfig {
+                rules: vec![ResourceRule {
+                    target_provider_id: "executor".into(),
+                    keys: vec!["base".into()],
+                }],
+                queue_timeout_ms: Some(150),
+            },
+        );
+        // Hold the key out of band so both plan calls must queue.
+        let holder = service
+            .resources
+            .acquire(vec!["base".into()], 999, "holder-plan", || {
+                Box::pin(async { false })
+            })
+            .await
+            .unwrap();
+        let plan = Plan {
+            plan_id: "waiter".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_DO,
+                op_id: "op".into(),
+                description: "queued call".into(),
+                call: Some(CapabilityCall {
+                    call_id: "waiter:0".into(),
+                    provider_id: "executor".into(),
+                    contract_id: "robonix/system/executor/builtin/get_all_plans".into(),
+                    args_json: "{}".into(),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut stream = service
+            .execute(Request::new(plan))
+            .await
+            .unwrap()
+            .into_inner();
+        // While queued, the authoritative snapshot names the holder. The
+        // dispatch task queues asynchronously, so poll until it shows up.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot: serde_json::Value =
+                serde_json::from_str(&service.runtime.active_plans_json().await).unwrap();
+            if snapshot["plans"][0]["ops"][0]["waiting_for"] == "holder-plan" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiting_for never appeared"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut timeout_detail = None;
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if let Some(state) = event.node_state
+                && state.state == State::Timeout as u32
+            {
+                timeout_detail = Some(state.operator_detail);
+            }
+        }
+        assert_eq!(
+            timeout_detail.as_deref(),
+            Some("timed out waiting for exclusive resource held by plan holder-plan")
+        );
+        // After the holder releases, a fresh plan's call proceeds.
+        holder.release().await;
+        let plan = Plan {
+            plan_id: "admitted".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_DO,
+                op_id: "op".into(),
+                description: "admitted call".into(),
+                call: Some(CapabilityCall {
+                    call_id: "admitted:0".into(),
+                    provider_id: "executor".into(),
+                    contract_id: "robonix/system/executor/builtin/get_all_plans".into(),
+                    args_json: "{}".into(),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut stream = service
+            .execute(Request::new(plan))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut succeeded = false;
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if let Some(state) = event.node_state
+                && state.state == State::Succeeded as u32
+            {
+                succeeded = true;
+            }
+        }
+        assert!(succeeded);
         atlas_server.abort();
     }
 }

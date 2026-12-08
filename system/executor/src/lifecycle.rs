@@ -283,6 +283,7 @@ mod tests {
             crate::sentinel_runtime::SentinelRuntime::for_test(),
             false,
             Arc::new(VerificationPolicy::new(false, vec![])),
+            Default::default(),
         );
         let runtime = svc.runtime.clone();
         runtime.close_admission().await.unwrap();

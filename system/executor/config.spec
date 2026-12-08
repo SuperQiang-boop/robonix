@@ -136,6 +136,51 @@ properties:
                 arguments and output. Any other JSON type stops Executor at
                 startup.
 
+  resources:
+    type: object
+    description: >-
+      Exclusive-resource arbitration for capability dispatch. Calls to
+      providers declaring the same resource key run one at a time, in arrival
+      order, across all plans and sessions; a queued node stays PENDING and
+      reports the holding plan as `waiting_for`. When the block has no
+      `resources` key, Executor falls back to the `resources` key of the YAML
+      file named by --config / ROBONIX_CONFIG_PATH, and with neither,
+      arbitrates nothing. A wrong type anywhere in this object stops Executor
+      at startup.
+    properties:
+      queue_timeout_ms:
+        type: integer
+        description: >-
+          Optional bound on how long a call may wait for a busy resource.
+          When it elapses the node fails with TIMEOUT and the plan's normal
+          failure handling applies. Absent or 0 waits indefinitely.
+      rules:
+        type: array
+        default: []
+        description: >-
+          Resource declarations. Two rules naming the same provider stop
+          Executor at startup.
+        items:
+          type: object
+          required: [target_provider_id, keys]
+          properties:
+            target_provider_id:
+              type: string
+              x-provider: true
+              description: >-
+                Provider whose capability calls occupy the declared keys.
+                Surrounding whitespace is removed; an empty value stops
+                Executor at startup.
+            keys:
+              type: array
+              items:
+                type: string
+              description: >-
+                Free-form resource keys, for example `base` or `arm`. Every
+                call to the provider occupies all listed keys until its node
+                reaches a final state, including verification. An empty list
+                stops Executor at startup.
+
   require_keystone:
     type: boolean
     default: false

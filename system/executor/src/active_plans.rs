@@ -53,6 +53,9 @@ struct PlanRun {
     /// op_id → latest RTDL node state observed during execution. Absent = the
     /// op has not started yet (reported as `pending`).
     op_state: HashMap<String, u32>,
+    /// op_id → plan holding the exclusive resource this op is queued for.
+    /// Present only while the op waits; cleared when the queue admits it.
+    op_waiting: HashMap<String, String>,
 }
 
 /// One op's static identity, snapshotted from the plan arena at register time.
@@ -162,6 +165,7 @@ impl PlanRuntime {
                 description: String::new(),
                 ops: Vec::new(),
                 op_state: HashMap::new(),
+                op_waiting: HashMap::new(),
             },
         );
         Ok(())
@@ -218,6 +222,20 @@ impl PlanRuntime {
         }
     }
 
+    /// Record why an op is queued: the plan holding its exclusive resource.
+    pub async fn record_op_waiting(&self, plan_id: &str, op_id: &str, holder: &str) {
+        if let Some(run) = self.inner.lock().await.get_mut(plan_id) {
+            run.op_waiting.insert(op_id.to_string(), holder.to_string());
+        }
+    }
+
+    /// Clear an op's queue annotation once the resource admits or drops it.
+    pub async fn clear_op_waiting(&self, plan_id: &str, op_id: &str) {
+        if let Some(run) = self.inner.lock().await.get_mut(plan_id) {
+            run.op_waiting.remove(op_id);
+        }
+    }
+
     /// Apply the `get_plan_status` builtin: return the plan's ops as JSON, each
     /// with `op_id`, `kind`, `description`, and current `state`.
     /// Errors when the plan is not in the active table (stale/wrong id, or
@@ -257,14 +275,18 @@ impl PlanRuntime {
                     .get(&op.op_id)
                     .map(|s| state_label(*s))
                     .unwrap_or("pending");
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "op_id": op.op_id,
                     "kind": kind_label(op.node_kind),
                     "description": op.description,
                     "provider_id": op.provider_id,
                     "contract_id": op.contract_id,
                     "state": state,
-                })
+                });
+                if let Some(holder) = run.op_waiting.get(&op.op_id) {
+                    entry["waiting_for"] = serde_json::json!(holder);
+                }
+                entry
             })
             .collect();
         ok_result(
@@ -300,16 +322,22 @@ impl PlanRuntime {
                     "description": run.description,
                     "op_count": run.ops.len(),
                     "cancelled": run.cancelled,
-                    "ops": run.ops.iter().map(|op| serde_json::json!({
-                        "op_id": op.op_id,
-                        "kind": kind_label(op.node_kind),
-                        "description": op.description,
-                        "provider_id": op.provider_id,
-                        "contract_id": op.contract_id,
-                        "state": run.op_state.get(&op.op_id)
-                            .map(|state| state_label(*state))
-                            .unwrap_or("pending"),
-                    })).collect::<Vec<_>>(),
+                    "ops": run.ops.iter().map(|op| {
+                        let mut entry = serde_json::json!({
+                            "op_id": op.op_id,
+                            "kind": kind_label(op.node_kind),
+                            "description": op.description,
+                            "provider_id": op.provider_id,
+                            "contract_id": op.contract_id,
+                            "state": run.op_state.get(&op.op_id)
+                                .map(|state| state_label(*state))
+                                .unwrap_or("pending"),
+                        });
+                        if let Some(holder) = run.op_waiting.get(&op.op_id) {
+                            entry["waiting_for"] = serde_json::json!(holder);
+                        }
+                        entry
+                    }).collect::<Vec<_>>(),
                 })
             })
             .collect();

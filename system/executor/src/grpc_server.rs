@@ -47,6 +47,8 @@ pub struct ExecutorServiceImpl {
     require_keystone: bool,
     /// Immutable verification timing and routing rules applied to submitted plans.
     pub(crate) verification: Arc<VerificationPolicy>,
+    /// Exclusive-resource arbitration shared by every plan's capability calls.
+    pub(crate) resources: crate::resource_arbiter::ResourceArbiter,
 }
 
 impl ExecutorServiceImpl {
@@ -57,6 +59,7 @@ impl ExecutorServiceImpl {
         sentinel: SentinelRuntime,
         require_keystone: bool,
         verification: Arc<VerificationPolicy>,
+        resources: crate::config::ResourcesConfig,
     ) -> Self {
         Self {
             atlas,
@@ -65,6 +68,7 @@ impl ExecutorServiceImpl {
             sentinel,
             require_keystone,
             verification,
+            resources: crate::resource_arbiter::ResourceArbiter::new(resources),
         }
     }
 

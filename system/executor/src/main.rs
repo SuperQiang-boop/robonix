@@ -23,6 +23,7 @@ mod output_view;
 mod pb;
 mod plan_input;
 mod plan_scheduler;
+mod resource_arbiter;
 mod rtdl_events;
 mod sentinel_runtime;
 mod verification;
@@ -272,6 +273,10 @@ async fn main() -> Result<()> {
         "loaded {} executor verification rule(s)",
         verification.len()
     );
+    info!(
+        "loaded {} executor resource rule(s)",
+        cfg.resources.rules.len()
+    );
     let sentinel_svc = SentinelServiceImpl::new(atlas.clone(), sentinel.clone());
     let svc = ExecutorServiceImpl::new(
         atlas.clone(),
@@ -279,6 +284,7 @@ async fn main() -> Result<()> {
         sentinel,
         cfg.require_keystone,
         verification,
+        cfg.resources,
     );
     svc.runtime
         .close_admission()

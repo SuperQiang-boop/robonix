@@ -23,6 +23,9 @@ pub(crate) struct NodeExecution {
     pub(crate) failed: bool,
     /// Pending background verification task, returning true if verification fails.
     pub(crate) verifier: Option<JoinHandle<bool>>,
+    /// Exclusive resources held for this call, released when the node's final
+    /// state (including verification) is reached.
+    pub(crate) claim: Option<crate::resource_arbiter::ResourceClaim>,
 }
 
 impl NodeExecution {
@@ -31,6 +34,7 @@ impl NodeExecution {
         Self {
             failed,
             verifier: None,
+            claim: None,
         }
     }
 }
@@ -227,6 +231,7 @@ pub(crate) async fn execute_call(
         return NodeExecution {
             failed: false,
             verifier: Some(verifier),
+            claim: None,
         };
     }
 
@@ -411,6 +416,7 @@ mod tests {
                     verifier_args: serde_json::json!({}),
                 }],
             )),
+            Default::default(),
         );
         executor
             .runtime

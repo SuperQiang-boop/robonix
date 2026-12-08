@@ -36,6 +36,30 @@ pub struct ExecutorConfig {
     pub require_keystone: bool,
     /// Timing and routing rules for verifying successful capability results.
     pub verification: VerificationConfig,
+    /// Provider-to-resource declarations serializing calls that share hardware.
+    pub resources: ResourcesConfig,
+}
+
+/// Exclusive-resource arbitration for capability dispatch.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ResourcesConfig {
+    /// Declarations mapping providers to the resource keys their calls occupy.
+    #[serde(default)]
+    pub rules: Vec<ResourceRule>,
+    /// Optional bound on how long a call may wait for a busy resource before
+    /// its node times out. Absent or zero waits indefinitely.
+    #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
+}
+
+/// Declare the exclusive resources every call to one provider occupies.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ResourceRule {
+    /// Provider whose capability calls occupy the declared keys.
+    pub target_provider_id: String,
+    /// Free-form resource keys, e.g. `base` or `arm`. Calls sharing any key
+    /// with an in-flight call wait until it finishes.
+    pub keys: Vec<String>,
 }
 
 /// Executor-wide verification timing plus capability-specific routes.
@@ -149,6 +173,9 @@ struct FileConfig {
     /// Verification settings used when the manifest block does not supply them.
     #[serde(default)]
     verification: Option<VerificationConfig>,
+    /// Resource settings used when the manifest block does not supply them.
+    #[serde(default)]
+    resources: Option<ResourcesConfig>,
 }
 
 /// Executor settings decoded from the manifest block passed through `--config-json`.
@@ -169,6 +196,9 @@ struct ManifestConfig {
     /// Manifest verification settings, which take precedence over YAML settings.
     #[serde(default)]
     verification: Option<VerificationConfig>,
+    /// Manifest resource settings, which take precedence over YAML settings.
+    #[serde(default)]
+    resources: Option<ResourcesConfig>,
 }
 
 impl ExecutorConfig {
@@ -188,6 +218,11 @@ impl ExecutorConfig {
             .or(file_cfg.verification)
             .unwrap_or_default();
         verification.rules = validate_verification_rules(verification.rules)?;
+        let mut resources = manifest_cfg
+            .resources
+            .or(file_cfg.resources)
+            .unwrap_or_default();
+        resources.rules = validate_resource_rules(resources.rules)?;
         let listen = args
             .listen
             .or(file_cfg.listen)
@@ -240,6 +275,7 @@ impl ExecutorConfig {
             sentinel_rules_seed,
             require_keystone,
             verification,
+            resources,
         })
     }
 }
@@ -335,6 +371,38 @@ fn validate_verification_rules(rules: Vec<VerificationRule>) -> Result<Vec<Verif
                 "duplicate verification rule for contract '{}' and provider '{}'",
                 rule.target_contract_id,
                 rule.target_provider_id.as_deref().unwrap_or("*")
+            );
+        }
+        normalized.push(rule);
+    }
+    Ok(normalized)
+}
+
+/// Normalize identifiers and reject ambiguous declarations before Executor starts.
+fn validate_resource_rules(rules: Vec<ResourceRule>) -> Result<Vec<ResourceRule>> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(rules.len());
+    for mut rule in rules {
+        rule.target_provider_id = rule.target_provider_id.trim().to_string();
+        if rule.target_provider_id.is_empty() {
+            bail!("resource target_provider_id must not be empty");
+        }
+        rule.keys = rule
+            .keys
+            .into_iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
+        if rule.keys.is_empty() {
+            bail!(
+                "resource keys must not be empty for provider '{}'",
+                rule.target_provider_id
+            );
+        }
+        if !seen.insert(rule.target_provider_id.clone()) {
+            bail!(
+                "duplicate resource rule for provider '{}'",
+                rule.target_provider_id
             );
         }
         normalized.push(rule);
@@ -597,6 +665,46 @@ mod tests {
         )))
         .unwrap_err();
         assert!(error.to_string().contains("duplicate verification rule"));
+    }
+
+    #[test]
+    fn parses_manifest_resource_rules() {
+        let cfg = ExecutorConfig::resolve(args(Some(
+            r#"{
+                "resources": {
+                    "queue_timeout_ms": 120000,
+                    "rules": [{"target_provider_id": "simple_nav", "keys": ["base"]}]
+                }
+            }"#,
+        )))
+        .unwrap();
+        assert_eq!(cfg.resources.rules.len(), 1);
+        assert_eq!(cfg.resources.rules[0].keys, ["base"]);
+        assert_eq!(cfg.resources.queue_timeout_ms, Some(120000));
+    }
+
+    #[test]
+    fn resources_default_to_no_arbitration() {
+        let cfg = ExecutorConfig::resolve(args(None)).unwrap();
+        assert!(cfg.resources.rules.is_empty());
+        assert_eq!(cfg.resources.queue_timeout_ms, None);
+    }
+
+    #[test]
+    fn rejects_duplicate_and_empty_resource_rules() {
+        let error = ExecutorConfig::resolve(args(Some(
+            r#"{"resources": {"rules": [
+                {"target_provider_id":"nav","keys":["base"]},
+                {"target_provider_id":"nav","keys":["arm"]}
+            ]}}"#,
+        )))
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate resource rule"));
+        let error = ExecutorConfig::resolve(args(Some(
+            r#"{"resources": {"rules": [{"target_provider_id":"nav","keys":[" "]}]}}"#,
+        )))
+        .unwrap_err();
+        assert!(error.to_string().contains("keys must not be empty"));
     }
 
     #[test]

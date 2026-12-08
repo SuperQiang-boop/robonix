@@ -142,6 +142,32 @@ was not dispatched.
   do not stop later siblings. Canceling a plan does not cancel a leaf already
   in `VERIFYING` or overwrite its verification result.
 
+## Exclusive resources
+
+Calls that drive the same hardware must not run concurrently. Declare the
+resources a provider's calls occupy in the deployment manifest:
+
+```yaml
+system:
+  executor:
+    resources:
+      queue_timeout_ms: 120000   # optional; absent or 0 waits indefinitely
+      rules:
+        - target_provider_id: simple_nav
+          keys: [base]
+```
+
+Every call to a declared provider occupies all its keys until the node reaches
+a final state, including verification. Calls sharing any key — across plans and
+sessions — queue in arrival order; multi-key claims are acquired atomically.
+A queued node stays `pending`, its event says which plan holds the resource,
+and `get_plan_status` / `list_active_plans` report the holder as `waiting_for`.
+Canceling a plan dequeues its waiting calls without dispatching them. When
+`queue_timeout_ms` elapses the waiting node fails with `timeout` and the plan's
+normal failure handling applies. Providers without a declaration are never
+arbitrated. Duplicate rules for one provider, empty keys, and wrong types stop
+Executor at startup.
+
 ## Sentinel policy
 
 Executor validates each supplied session token with the Atlas provider named by
@@ -215,6 +241,7 @@ Control execution writes `[executor/rtdl]` info records for its limit, condition
 | [plan_scheduler.rs](src/plan_scheduler.rs) | Scheduling and cleanup |
 | [capability_execution.rs](src/capability_execution.rs) | One `do` call's execution and verification flow |
 | [active_plans.rs](src/active_plans.rs) | Active state, queries, and cancellation |
+| [resource_arbiter.rs](src/resource_arbiter.rs) | Exclusive-resource queueing across plans |
 | [rtdl_events.rs](src/rtdl_events.rs), [pb.rs](src/pb.rs) | Event helpers and generated protobuf modules |
 | [verification.rs](src/verification.rs), [dispatch/](src/dispatch/) | Result verification and capability dispatch |
 
