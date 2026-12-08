@@ -302,6 +302,19 @@ if [[ "${SCENE_PERCEPTION_BACKEND:-}" == dualmap && "$TARGET" != x86-docker ]]; 
     fetch_hf_weight "laion/CLIP-ViT-B-32-laion2B-s34B-b79K" "open_clip_pytorch_model.bin" "$REPLICA_CLIP_DEST"
 fi
 
+# The dualmap image layer COPYs these instead of curling inside the build:
+# a mid-transfer reset from ghfast.top used to fail the whole layer with no
+# retry, resume or mirror fallback.
+if [[ "$TARGET" == x86-docker && "${SCENE_PERCEPTION_BACKEND:-}" != "concept_graphs" ]]; then
+    DUALMAP_CONTEXT="$PKG/docker/_build/dualmap-models"
+    mkdir -p "$DUALMAP_CONTEXT"
+    fetch_weight \
+        "https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-s.pt" \
+        "$DUALMAP_CONTEXT/FastSAM-s.pt"
+    fetch_hf_weight "apple/MobileCLIP-S2-OpenCLIP" "open_clip_pytorch_model.bin" \
+        "$DUALMAP_CONTEXT/mobileclip_s2_datacompdr.bin"
+fi
+
 if [[ "$TARGET" == x86-docker ]]; then
     FULL_CONTEXT="$PKG/docker/_build/full-models"
     rm -rf "$FULL_CONTEXT"
@@ -491,7 +504,6 @@ if [[ "$TARGET" == "x86-docker" && "${SCENE_PERCEPTION_BACKEND:-}" != "concept_g
     fi
     docker build "${DOCKER_BUILD_FLAGS[@]}" -f docker/Dockerfile.dualmap \
         --build-arg BASE_IMAGE="$IMG" \
-        --build-arg HF_ENDPOINT="$HF_MIRROR" \
         -t robonix-scene-dualmap docker/
     TRT_IMG=robonix-scene-dualmap
 fi

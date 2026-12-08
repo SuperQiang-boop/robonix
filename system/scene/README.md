@@ -730,7 +730,8 @@ ROBONIX_SCENE_BUILDKIT_SYNTAX=registry.example/docker/dockerfile:1.7@sha256:<dig
 ```
 
 Model files are downloaded on the host with retries, staged under the ignored
-`docker/_weights/` build context, and reused through
+`docker/_weights/` build context (DualMap's FastSAM and MobileCLIP-S2 under
+`docker/_build/dualmap-models/`), and reused through
 `ROBONIX_MODEL_CACHE_DIR`. OpenCLIP uses the staged
 `open_clip_pytorch_model.bin` directly instead of resolving a symbolic model
 name through the Hugging Face metadata API. `RBNX_HF_MIRROR` selects the
