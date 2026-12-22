@@ -46,14 +46,31 @@ jobs:
           ROBONIX_SCENE_ROS_BASE_IMAGE: ros:humble-ros-base
         run: bash scripts/build.sh --images-only
       - name: Publish both images to GHCR
+        shell: bash
         run: |
+          # Retry the failing tag while the runner still has the built images.
+          push_image() {
+            local image="$1" delay log="$RUNNER_TEMP/scene-push.log"
+            for delay in 0 10 30 60; do
+              if (( delay )); then
+                echo "::warning::GHCR reported a missing blob. Retrying $image in ${delay}s."
+                sleep "$delay"
+              fi
+              if docker push "$image" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              grep -Eiq 'unknown blob|blob unknown' "$log" || return 1
+            done
+            return 1
+          }
+
           repo="$ROBONIX_SCENE_PREBUILT"
           tag="$(bash scripts/image_tag.sh)"
           for suffix in '' -dualmap; do
             image="$repo:$tag$suffix"
             docker tag "robonix-scene$suffix" "$image"
-            docker push "$image"
+            push_image "$image"
           done
           docker tag robonix-scene-dualmap "$repo:cache"
-          docker push "$repo:cache"
+          push_image "$repo:cache"
           echo "ROBONIX_SCENE_PREBUILT=$repo" >> "$GITHUB_STEP_SUMMARY"
