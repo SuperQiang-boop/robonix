@@ -513,7 +513,7 @@ async fn run_session(
                             spoke_any = true;
                             let t_tts = std::time::Instant::now();
                             let say_chars = s.chars().count();
-                            if let Err(e) = synthesize_and_play(
+                            if let Err(error) = synthesize_and_play(
                                 &atlas,
                                 &req.tts_node_id,
                                 &req.speaker_node_id,
@@ -524,13 +524,7 @@ async fn run_session(
                             )
                             .await
                             {
-                                let _ = tx
-                                    .send(Ok(event_status(
-                                        KIND_TTS_DONE,
-                                        &session_id,
-                                        &format!("tts skipped: {e:#}"),
-                                    )?))
-                                    .await;
+                                let _ = tx.send(Ok(tts_skipped(&session_id, &error)?)).await;
                             }
                             info!(
                                 "[profile] tts+play +{} ms ({} chars spoken)",
@@ -540,7 +534,8 @@ async fn run_session(
                         }
                     }
                     Err(e) => {
-                        anyhow::bail!("Pilot stream error: {e}");
+                        let status = super::preserve_pilot_status(&e, tonic::Code::Internal);
+                        anyhow::bail!("Pilot stream error: {}", status.message());
                     }
                 }
             }
@@ -567,7 +562,7 @@ async fn run_session(
     };
     if req.tts_enabled
         && !tail.trim().is_empty()
-        && let Err(e) = synthesize_and_play(
+        && let Err(error) = synthesize_and_play(
             &atlas,
             &req.tts_node_id,
             &req.speaker_node_id,
@@ -578,13 +573,7 @@ async fn run_session(
         )
         .await
     {
-        let _ = tx
-            .send(Ok(event_status(
-                KIND_TTS_DONE,
-                &session_id,
-                &format!("tts skipped: {e:#}"),
-            )?))
-            .await;
+        let _ = tx.send(Ok(tts_skipped(&session_id, &error)?)).await;
     }
 
     Ok(())
@@ -1150,6 +1139,15 @@ async fn speak_text(
 
 /// Play reply text through speech/speak when available, otherwise synthesize
 /// PCM and stream it to the selected speaker. Reports acceptance via events.
+fn tts_skipped(session_id: &str, error: &anyhow::Error) -> Result<VoiceEvent, Status> {
+    let code = error
+        .downcast_ref::<Status>()
+        .map(Status::code)
+        .unwrap_or(tonic::Code::Internal);
+    warn!("[liaison/voice] speech synthesis or playback failed ({code:?})");
+    event_status(KIND_TTS_DONE, session_id, "tts skipped")
+}
+
 async fn synthesize_and_play(
     atlas: &Arc<Mutex<AtlasClient>>,
     tts_pin: &str,

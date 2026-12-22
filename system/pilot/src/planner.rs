@@ -25,7 +25,7 @@ use crate::service::{self, PilotStreamBody, SessionState};
 use crate::state_context;
 use crate::tasks::{self, Applied, TaskFields, TaskTable};
 use crate::transcript::Transcript;
-use crate::vlm::{Message, ReplyShape, VlmClient, VlmStreamItem};
+use crate::vlm::{ConnectionRetries, Message, ReplyShape, VlmClient, VlmStreamItem};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use robonix_atlas::client::AtlasClient;
@@ -247,24 +247,6 @@ impl std::error::Error for UnusableModelOutput {}
 /// Tag a rejected model reply so it reaches the client as its own condition.
 fn unusable_output(error: anyhow::Error) -> anyhow::Error {
     error.context(UnusableModelOutput)
-}
-
-/// Whether a rejected reply may be corrected in another round.
-///
-/// Cancelling this attempt must release nothing that could still run: only a
-/// dispatched capability call has effects, so operators alone are safe to
-/// abandon even though the stream never reported completion. A call that was
-/// dispatched needs the stream to have ended first, so its results are in.
-fn correction_is_safe(
-    invalid_output: bool,
-    canceled_cleanly: bool,
-    live: &crate::stream_execution::StreamExecution,
-) -> bool {
-    invalid_output
-        && canceled_cleanly
-        && (live.plan.plan_id.is_empty()
-            || !live.plan.nodes.iter().any(|node| node.call.is_some())
-            || (live.complete && !live.transport_failed))
 }
 
 pub(crate) const RTDL_SEQUENCE: u32 = 0;
@@ -1653,7 +1635,18 @@ struct VlmTextCompletion {
 /// compaction ledger. Best-effort: callers keep source history if it fails.
 async fn collect_vlm_text(vlm: &VlmClient, messages: &[Message]) -> Option<VlmTextCompletion> {
     let mut stream = vlm
-        .chat_stream(messages, &[], None, ReplyShape::Text, "summary", None)
+        .chat_stream(
+            messages,
+            &[],
+            None,
+            ReplyShape::Text,
+            "summary",
+            None,
+            &mut ConnectionRetries {
+                used: 0,
+                report: &|_| {},
+            },
+        )
         .await
         .ok()?;
     let mut text = String::new();
@@ -1666,7 +1659,8 @@ async fn collect_vlm_text(vlm: &VlmClient, messages: &[Message]) -> Option<VlmTe
             // reasoning into the summary.
             VlmStreamItem::ReasoningDelta(_)
             | VlmStreamItem::ToolCall(_)
-            | VlmStreamItem::Finish => {}
+            | VlmStreamItem::Finish
+            | VlmStreamItem::CutOff => {}
         }
     }
     Some(VlmTextCompletion { text, usage })
@@ -1804,7 +1798,12 @@ async fn publish_stream(
         // Make retained results available before a correction request is planned.
         driver.await;
     } else {
-        tokio::spawn(driver);
+        // A failed cancellation can skip drain(). Retain any ready results
+        // before returning and leave pending I/O with the session.
+        let mut driver = Box::pin(driver);
+        if futures_util::poll!(&mut driver).is_pending() {
+            tokio::spawn(driver);
+        }
     }
 }
 
@@ -1978,6 +1977,20 @@ pub async fn run_turn(
     // replan without limit; this bounds every path by the same cap.
     let mut requests = 0usize;
     let mut output_retries = 0usize;
+    let report = |message| {
+        let _ = tx.try_send(Ok(service::pack(
+            &session_id,
+            PilotStreamBody::Status(SessionStatusEvent {
+                session_id: session_id.clone(),
+                state: SessionState::Active as u32,
+                message,
+            }),
+        )));
+    };
+    let mut retries = ConnectionRetries {
+        used: 0,
+        report: &report,
+    };
     let mut reply_shape = ReplyShape::RtdlEnvelope;
 
     'supervisor: loop {
@@ -2263,27 +2276,18 @@ pub async fn run_turn(
             round,
         );
         let mut streamed_task: Option<(Option<String>, Option<String>)> = None;
-        // Opening cannot dispatch RTDL nodes, so one retry is safe here.
-        let mut open_retried = false;
-        let mut stream = loop {
-            match vlm
-                .chat_stream(
-                    &messages,
-                    &[],
-                    Some(vlm.prompt_cache_key()),
-                    reply_shape,
-                    "plan",
-                    Some(vlm_idle_timeout()),
-                )
-                .await
-            {
-                Ok(stream) => break stream,
-                Err(error) if !open_retried => {
-                    warn!("[pilot/vlm] opening stream failed; retrying once: {error:#}");
-                    open_retried = true;
-                }
-                Err(error) => return Err(error),
-            }
+        let mut stream = tokio::select! {
+            biased;
+            _ = term_signal.changed() => return_interrupted!(&forest.trees),
+            opened = vlm.chat_stream(
+                &messages,
+                &[],
+                Some(vlm.prompt_cache_key()),
+                reply_shape,
+                "plan",
+                Some(vlm_idle_timeout()),
+                &mut retries,
+            ) => opened.map_err(|error| service::model_open_status(&error, retries.used))?,
         };
         // Retain the sent context even if generation is later interrupted.
         append_request_context(history, &runtime_context);
@@ -2300,6 +2304,10 @@ pub async fn run_turn(
         let mut stream_error: Option<anyhow::Error> = None;
         let mut execution_failed = false;
         let mut invalid_output = false;
+        let mut connection_problem = None;
+        let mut idle_timeout = false;
+        let mut duplicate_in_flight = false;
+        let mut cut_off = false;
         let mut reasoning_bytes = 0_usize;
         let idle = tokio::time::sleep(vlm_idle_timeout());
         tokio::pin!(idle);
@@ -2336,7 +2344,7 @@ pub async fn run_turn(
                         Err(error) => { live.transport_failed = true; stream_error = Some(error); break; }
                     }
                 }
-                () = &mut idle => { stream.mark_timed_out(); stream_error = Some(anyhow::anyhow!("VLM stream idle timeout")); break; }
+                () = &mut idle => { stream.mark_timed_out(); idle_timeout = true; connection_problem = Some("The model stopped responding"); stream_error = Some(anyhow::anyhow!("VLM stream idle timeout")); break; }
                 item = stream.next() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + vlm_idle_timeout());
                     match item {
@@ -2369,6 +2377,7 @@ pub async fn run_turn(
                                     execution_failed = true; break;
                                 }
                                 Ok(Some(crate::stream_execution::SubmissionInterrupt::Duplicate(call))) => {
+                                    duplicate_in_flight = true;
                                     invalid_output = true;
                                     stream_error = Some(anyhow::anyhow!("{call} is already in flight with the same arguments; wait for its result instead of calling it again"));
                                     break;
@@ -2399,8 +2408,17 @@ pub async fn run_turn(
                             "[pilot/prompt] {}",
                             usage_totals.record(round, cache_epoch, &usage)
                         ),
-                        Some(Ok(_)) => {},
-                        Some(Err(error)) => { live.transport_failed = true; stream_error = Some(error); break; }
+                        Some(Ok(VlmStreamItem::CutOff)) => cut_off = true,
+                        Some(Ok(VlmStreamItem::Finish)) => {},
+                        Some(Err(error)) => {
+                            connection_problem = Some(if parser.text().trim().is_empty() {
+                                "The model stream ended without a reply"
+                            } else {
+                                "The model connection dropped"
+                            });
+                            stream_error = Some(error);
+                            break;
+                        }
                         None => break,
                     }
                 }
@@ -2443,6 +2461,14 @@ pub async fn run_turn(
             if let Some(error) = stream_error {
                 return Err(error);
             }
+            if cut_off {
+                connection_problem = Some(if parser.text().trim().is_empty() {
+                    "The model stream ended without a reply"
+                } else {
+                    "The model reply was interrupted"
+                });
+                anyhow::bail!("VLM response ended without a finish marker");
+            }
             debug!("[pilot/rtdl/raw] raw_content={}", parser.text());
             if parser.preamble_bytes > 0 {
                 warn!(
@@ -2474,12 +2500,65 @@ pub async fn run_turn(
             Ok(parsed) => parsed,
             Err(error) => {
                 let cleanup = live.cancel(executor).await;
-                let retry = correction_is_safe(invalid_output, cleanup.is_ok(), &live)
-                    && output_retries < 2
-                    && requests < max_rounds;
+                let dispatched = !live.plan.plan_id.is_empty()
+                    && live.plan.nodes.iter().any(|node| node.call.is_some());
+                let ended = live.complete && !live.transport_failed;
+                let replan_safe =
+                    cleanup.is_ok() && (!dispatched || ended) && requests < max_rounds;
                 publish_stream(live, forest, history, tx, &session_id).await;
-                if retry {
+                if dispatched
+                    && (connection_problem.is_some() || (invalid_output && !duplicate_in_flight))
+                {
+                    // Replaying a partial plan can repeat a completed side effect.
+                    take_interrupts(forest, history, tasks, round, &session_id, tx).await;
+                    let state = if cleanup.is_ok() && ended {
+                        "The plan ended. Completed actions were not undone."
+                    } else {
+                        "Cancellation is unconfirmed. Actions may still be running."
+                    };
+                    let reason = connection_problem.unwrap_or("The model returned an invalid plan");
+                    let message = format!(
+                        "{reason} after dispatch. {state} Check execution results before asking to continue."
+                    );
+                    history.push(Message::user(&format!(
+                        "{message} Do not resume this work unless the user explicitly asks."
+                    )));
+                    return Err(tonic::Status::failed_precondition(message).into());
+                }
+                if let Some(reason) = connection_problem {
+                    if replan_safe
+                        && tokio::select! {
+                            biased;
+                            _ = term_signal.changed() => return_interrupted!(&forest.trees),
+                            retry = retries.wait(reason, None) => retry,
+                        }
+                    {
+                        should_plan = true;
+                        continue 'supervisor;
+                    }
+                    let message = format!(
+                        "{reason} after {} retries. Check the model service and try again.",
+                        retries.used
+                    );
+                    return Err(if idle_timeout {
+                        tonic::Status::deadline_exceeded(message)
+                    } else {
+                        tonic::Status::unavailable(message)
+                    }
+                    .into());
+                }
+                let problem = if parser.text().trim().is_empty() {
+                    "The model returned an empty reply"
+                } else if error.to_string().starts_with("response requires ") {
+                    "The model omitted a required field (content, rtdl_description or rtdl)"
+                } else {
+                    "The model returned an invalid plan"
+                };
+                if invalid_output && replan_safe && output_retries < 2 {
                     output_retries += 1;
+                    report(format!(
+                        "{problem}. Requesting a correction ({output_retries}/2)."
+                    ));
                     if parser.text().trim().is_empty() {
                         reply_shape = ReplyShape::RtdlJsonObject;
                     }
@@ -2508,10 +2587,16 @@ pub async fn run_turn(
                         error.context(format!("plan cancellation failed: {cancel_error:#}"))
                     );
                 }
+                if invalid_output {
+                    return Err(tonic::Status::internal(format!(
+                        "{problem} after {output_retries} corrections. Check the model settings and try again."
+                    )).into());
+                }
                 return Err(error);
             }
         };
         output_retries = 0;
+        retries.used = 0;
         reply_shape = ReplyShape::RtdlEnvelope;
         if live.plan.nodes.is_empty()
             && forest.revision.load(Ordering::Acquire) != planning_revision
@@ -3471,12 +3556,12 @@ mod tests {
         RTDL_PROTOCOL_REMINDER, RTDL_REPEAT, RTDL_SEQUENCE, RUN_TAG, TaskTable, TreeMeta, TreeStep,
         UsageTotals, append_request_context, append_steer, assemble_planning_messages,
         build_capability_target_map, build_display_capabilities, build_forest_block,
-        build_system_prompt, configured_vlm_idle_timeout, correction_is_safe,
-        executor_active_snapshot, feed_results_into_history, format_plan_summary,
-        invalid_cancel_target, is_control_only, is_legacy_plan_control_contract,
-        is_terminal_executor_state, parse_meta_plan_op, record_dispatched_plan,
-        repeat_result_message, rtdl_node_kind_name, rtdl_state_name, should_replan_after_plan_done,
-        skip_memory_prefetch, task_is_session_end, upsert_terminal_result,
+        build_system_prompt, configured_vlm_idle_timeout, executor_active_snapshot,
+        feed_results_into_history, format_plan_summary, invalid_cancel_target, is_control_only,
+        is_legacy_plan_control_contract, is_terminal_executor_state, parse_meta_plan_op,
+        record_dispatched_plan, repeat_result_message, rtdl_node_kind_name, rtdl_state_name,
+        should_replan_after_plan_done, skip_memory_prefetch, task_is_session_end,
+        upsert_terminal_result,
     };
     use crate::pb::pilot::rtdl_node_state::RtdlNodeStateEnum;
     use crate::pb::pilot::{
@@ -3519,85 +3604,6 @@ mod tests {
             call.call_id = format!("{}:{index}", plan.plan_id);
         }
         Ok(plan)
-    }
-
-    /// A reply refused because another tree already runs that call is worth a
-    /// correction round: nothing was dispatched, so abandoning it releases
-    /// nothing. A dispatched call still needs the stream to end first, or the
-    /// correction would race work that is already running.
-    #[test]
-    fn a_refused_reply_is_correctable_only_before_any_call_dispatches() {
-        let call = CapabilityCall {
-            provider_id: "navigation".into(),
-            contract_id: "navigate".into(),
-            args_json: r#"{"x":1}"#.into(),
-            ..Default::default()
-        };
-        let live = |plan: Plan, complete: bool, transport_failed: bool| {
-            let mut live = crate::stream_execution::StreamExecution::default();
-            live.plan = plan;
-            live.complete = complete;
-            live.transport_failed = transport_failed;
-            live
-        };
-        let operator_only = Plan {
-            plan_id: "p".into(),
-            nodes: vec![RtdlNode {
-                node_kind: RTDL_SEQUENCE,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let dispatched = Plan {
-            plan_id: "p".into(),
-            nodes: vec![RtdlNode {
-                node_kind: RTDL_DO,
-                call: Some(call),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        // Refused before any call was dispatched: correctable even though the
-        // stream never reported completion.
-        assert!(correction_is_safe(
-            true,
-            true,
-            &live(operator_only, false, false)
-        ));
-        assert!(correction_is_safe(
-            true,
-            true,
-            &live(Plan::default(), false, false)
-        ));
-
-        // A dispatched call may still be running: wait for its stream to end.
-        assert!(!correction_is_safe(
-            true,
-            true,
-            &live(dispatched.clone(), false, false)
-        ));
-        assert!(correction_is_safe(
-            true,
-            true,
-            &live(dispatched.clone(), true, false)
-        ));
-        assert!(
-            !correction_is_safe(true, true, &live(dispatched, true, true)),
-            "a lost stream leaves results unknown"
-        );
-
-        // Nothing corrects output that was not rejected, or a failed cancel.
-        assert!(!correction_is_safe(
-            false,
-            true,
-            &live(Plan::default(), false, false)
-        ));
-        assert!(!correction_is_safe(
-            true,
-            false,
-            &live(Plan::default(), false, false)
-        ));
     }
 
     #[test]
@@ -4249,9 +4255,11 @@ mod tests {
     /// the task. `in_flight` is a read already running in an earlier tree, which
     /// finishes while the first reply streams. Returns the model requests, the
     /// arguments Executor received, and the events the client saw.
+    /// `drop_first` closes the first model connection instead of holding it open.
     async fn turn_against_fakes(
         first_reply: &'static str,
         in_flight: Option<&str>,
+        drop_first: bool,
     ) -> (Vec<String>, Vec<String>, Vec<super::PilotEvent>) {
         use crate::channel::test_support::{declare_executor, executor_conn, executor_registry};
         use crate::pb::executor::{SystemExecutorControlPlan, SystemExecutorExecuteStream};
@@ -4311,6 +4319,7 @@ mod tests {
                     call_signatures: HashMap::from([(1, super::call_signature(&call))]),
                     steps: Vec::new(),
                     repeat_counts: HashMap::new(),
+                    reclaimed: false,
                 },
             );
             forest.interrupt_tx.clone()
@@ -4356,7 +4365,10 @@ mod tests {
                         socket.write_all(format!("{:x}\r\n{}\r\n",injected.len(),injected).as_bytes()).await.unwrap();
                     }
                     socket.write_all(format!("{:x}\r\n{}\r\n",event.len(),event).as_bytes()).await.unwrap();
-                    if index == 0 { std::future::pending::<()>().await; }
+                    if index == 0 {
+                        if drop_first { return; }
+                        std::future::pending::<()>().await;
+                    }
                     let end = "data: [DONE]\n\n";
                     socket.write_all(format!("{:x}\r\n{}\r\n0\r\n\r\n",end.len(),end).as_bytes()).await.unwrap();
                 });
@@ -4411,16 +4423,25 @@ mod tests {
         http.abort();
         grpc.abort();
         let result = result.expect("generation must finish within its test bound");
-        assert!(
-            result.is_ok(),
-            "the turn must reach replanning, not turn Internal error: {result:?}"
-        );
+        if drop_first {
+            let error = result.expect_err("a dispatched plan must not restart after a disconnect");
+            let status = error.downcast_ref::<tonic::Status>().unwrap();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(status.message().contains("asking to continue"));
+            assert!(history.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|s| s.contains("completed action"))
+            }));
+        } else {
+            result.unwrap();
+        }
         let mut seen = Vec::new();
         while let Ok(event) = events.try_recv() {
             seen.push(event.unwrap());
         }
         let requests = requests.lock().await.clone();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), if drop_first { 1 } else { 2 });
         assert!(
             requests
                 .iter()
@@ -4435,6 +4456,7 @@ mod tests {
         let (requests, calls, events) = turn_against_fakes(
             r#"{"content":"","rtdl_description":"recover file access","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"recover file access","children":[{"op":"do","cap":"executor.builtin_read_file","args":{"path":"completed"}},{"op":"do","cap":"executor.builtin_read_file","args":{"path":"missing"}}"#,
             None,
+            false,
         )
         .await;
         assert!(requests[1].contains("No such file or directory"));
@@ -4461,10 +4483,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_model_connection_after_dispatch_retains_results_and_stops() {
+        let (requests, calls, _) = turn_against_fakes(
+            r#"{"content":"","rtdl_description":"read one","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"read one","children":[{"op":"do","cap":"executor.builtin_read_file","args":{"path":"first"}},"#,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            calls.len(),
+            1,
+            "the completed call must not be redispatched"
+        );
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
     async fn repeating_a_call_in_flight_is_corrected_without_ending_the_turn() {
         let (requests, calls, _) = turn_against_fakes(
             r#"{"content":"","rtdl_description":"read both","message_updates":[],"rtdl_parent_task_id":"T1","task_updates":[],"rtdl":{"op":"sequence","description":"read both","children":[{"op":"do","cap":"executor.builtin_read_file","args":{"path":"new"}},{"op":"do","cap":"executor.builtin_read_file","args":{"path":"busy"}}"#,
             Some("busy"),
+            false,
         )
         .await;
         assert_eq!(calls.len(), 1, "the repeated call must not be dispatched");
@@ -4483,6 +4522,7 @@ mod tests {
                 call_signatures: HashMap::from([(2, "camera|snapshot|{}".into())]),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                reclaimed: false,
             },
         );
         let mut execution = crate::stream_execution::StreamExecution::default();
@@ -4615,6 +4655,7 @@ mod tests {
                 call_signatures: calls.into(),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                reclaimed: false,
             },
         );
         let mut tasks = TaskTable::default();
