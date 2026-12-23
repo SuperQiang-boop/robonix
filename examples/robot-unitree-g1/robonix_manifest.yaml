@@ -53,6 +53,7 @@ env:
   SCENE_WEB_HOST: 127.0.0.1
 
   ROBONIX_SCENE_ROS_DISTRO: humble
+  ROBONIX_NAV2_PREBUILT: ghcr.io/superqiang-boop/robonix/nav2
 
   # The G1 is CPU-only (no NVIDIA GPU in the torso). Force CPU backends
   # for Scene and any inference pipelines.

@@ -146,6 +146,8 @@ production ROS guard with a synthetic cancellation service in a network-isolated
 container (`ROS_DOMAIN_ID=217`, `ROS_LOCALHOST_ONLY=1`); it checks exact UUIDs,
 cached reports, persist-before-cancel ordering and zero output after a trip.
 
+G1 sets `ROBONIX_NAV2_PREBUILT` to `ghcr.io/superqiang-boop/robonix/nav2` without a tag. On x86 Docker, the build checks the local image cache, then pulls the tag from `bash scripts/image_tag.sh`. The **Nav2 images** workflow publishes this tag and `:cache`. Only the matching tag is used for deployment. If the pull fails, the build runs locally. Set `RBNX_BUILD_CLEAN=1` or `ROBONIX_NAV2_ROS_BASE_IMAGE` to force a local build.
+
 Rebuild the navigation image after changing these C++ plugins using
 `RBNX_PACKAGE_ROOT="$PWD" bash scripts/build.sh` from this service directory.
 The Docker build context is the service root, with runtime data excluded by

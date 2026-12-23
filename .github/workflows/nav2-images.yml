@@ -1,0 +1,64 @@
+name: Nav2 images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, dev, adopt/upstream-dev]
+    paths:
+      - .github/workflows/nav2-images.yml
+      - examples/robot-unitree-g1/services/service-navigation-rbnx/.dockerignore
+      - examples/robot-unitree-g1/services/service-navigation-rbnx/docker/**
+      - examples/robot-unitree-g1/services/service-navigation-rbnx/scripts/image_tag.sh
+      - examples/robot-unitree-g1/services/service-navigation-rbnx/terminal_controller/**
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/robot-unitree-g1/services/service-navigation-rbnx
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "REPO=ghcr.io/${GITHUB_REPOSITORY,,}/nav2" >> "$GITHUB_ENV"
+      - name: Build and check Humble navigation plugins
+        run: |
+          tag="$(bash scripts/image_tag.sh)"
+          docker build --platform linux/amd64 -f docker/Dockerfile \
+            --build-arg ROS_BASE_IMAGE=ros:humble-ros-base \
+            --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "$REPO:cache" \
+            -t "$REPO:$tag" -t "$REPO:cache" .
+          docker run --rm --network none --entrypoint bash "$REPO:$tag" -ec '
+            source /opt/ros/humble/setup.bash
+            source /opt/robonix_nav2_terminal/setup.bash
+            ros2 pkg prefix nav2_bringup
+            ros2 pkg prefix robonix_nav2_terminal
+          '
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Publish Nav2 to GHCR
+        run: |
+          for image in "$REPO:$TAG" "$REPO:cache"; do
+            for delay in 0 10 30 60; do
+              sleep "$delay"
+              if docker push "$image" 2>&1 | tee "$RUNNER_TEMP/nav2-push.log"; then
+                break
+              fi
+              if [[ "$delay" == 60 ]] || ! grep -Eiq 'unknown blob|blob unknown' "$RUNNER_TEMP/nav2-push.log"; then
+                exit 1
+              fi
+              echo "::warning::GHCR reported a missing blob. Retrying $image."
+            done
+          done
+          echo "ROBONIX_NAV2_PREBUILT=$REPO" >> "$GITHUB_STEP_SUMMARY"
