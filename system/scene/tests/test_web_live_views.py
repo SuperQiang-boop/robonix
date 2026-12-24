@@ -368,6 +368,16 @@ def _proxy_client():
                                    hub=None, rerun_sink=_FakeSink()))
 
 
+def test_extensionless_rerun_import_resolves_to_javascript(tmp_path, monkeypatch):
+    monkeypatch.setattr(_web_module(), "RERUN_VIEWER_DIR", str(tmp_path))
+    (tmp_path / "re_viewer.js").write_text("export default 42;")
+    response = _proxy_client().get("/assets/rerun/re_viewer")
+    assert response.status_code == 200
+    assert response.url.path == "/assets/rerun/re_viewer.js"
+    assert "javascript" in response.headers["content-type"]
+    assert response.text == "export default 42;"
+
+
 def test_the_data_source_is_on_scenes_own_origin():
     """rerun takes an absolute source URL whose path must be exactly `/proxy`;
     it has to name the host the reader reached, not a port scene bound."""

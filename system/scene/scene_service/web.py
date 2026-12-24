@@ -1887,6 +1887,10 @@ def make_app(*, registry: ObjectRegistry,
             (float(obj.pose.x), float(obj.pose.y), float(obj.pose.z)))
         return JSONResponse({"ok": bool(ok)})
 
+    async def rerun_module(_request) -> RedirectResponse:
+        """Resolve extensionless imports from older viewer clients."""
+        return RedirectResponse("/assets/rerun/re_viewer.js")
+
     async def rerun_host(_request) -> HTMLResponse:
         """The viewer page; opening it is what starts the viewer."""
         if rerun_sink is not None:
@@ -1912,6 +1916,7 @@ def make_app(*, registry: ObjectRegistry,
         Mount("/web_assets",
               app=StaticFiles(directory=_ASSET_DIR, check_dir=False),
               name="web-assets"),
+        Route("/assets/rerun/re_viewer", rerun_module, methods=["GET"]),
         Mount("/assets/rerun",
               app=StaticFiles(directory=RERUN_VIEWER_DIR, check_dir=False),
               name="rerun-assets"),
