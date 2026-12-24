@@ -191,7 +191,7 @@ pub async fn execute_build(
         }
     }
     let package_root = resolve_package_path(&config, path, global)?;
-    build::execute_local(package_root, clean).await
+    build::execute_local(package_root, clean, config.robonix_source_path.as_deref()).await
 }
 
 /// URLs to try for a repository: for GitHub, the `RBNX_GH_MIRROR` prefix
@@ -487,7 +487,12 @@ fn build_deploy_manifest(
         output::step(r.section, &r.name);
         let (pkg_name, version) = read_pkg_meta(&canon, r.manifest_override.as_deref());
         let location = rel_to(&manifest_dir, &canon);
-        match build::build_local_package(&canon, clean, r.manifest_override.as_deref()) {
+        match build::build_local_package(
+            &canon,
+            clean,
+            r.manifest_override.as_deref(),
+            config.robonix_source_path.as_deref(),
+        ) {
             Ok(()) => built.push(Row {
                 section: r.section,
                 name: r.name.clone(),
@@ -767,7 +772,12 @@ pub async fn execute_start(
 
     if !manifest.build.trim().is_empty() && !build::build_stamp_path(&package_root).exists() {
         output::sub_step("No rbnx-build/.rbnx-built — running package build first");
-        build::build_local_package(&package_root, false, manifest_override)?;
+        build::build_local_package(
+            &package_root,
+            false,
+            manifest_override,
+            config.robonix_source_path.as_deref(),
+        )?;
     }
 
     let exports = env

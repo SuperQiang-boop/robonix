@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Build command: run the package's build.script
 
+use super::build_cache as cache;
+
 use anyhow::{Context, Result};
 use robonix_cli::manifest;
 use robonix_cli::output;
@@ -8,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const RBNX_BUILD_DIR: &str = "rbnx-build";
+pub(super) const RBNX_BUILD_DIR: &str = "rbnx-build";
 const RBNX_BUILT_STAMP: &str = "rbnx-build/.rbnx-built";
 
 pub fn build_stamp_path(package_root: &Path) -> PathBuf {
@@ -35,21 +37,53 @@ fn run_build_shell(package_root: &Path, body: &str, clean: bool) -> Result<()> {
     Ok(())
 }
 
-fn build_local(package_root: &Path, manifest: &manifest::Manifest, clean: bool) -> Result<()> {
-    let _summary = manifest.validate_and_summarize()?;
+fn build_local(
+    package_root: &Path,
+    detected: &manifest::DetectedManifest,
+    clean: bool,
+    source: Option<&Path>,
+) -> Result<()> {
+    let manifest = &detected.manifest;
+    manifest.validate_and_summarize()?;
+    let inputs = cache::inputs(package_root, detected, source).unwrap_or_else(|err| {
+        output::warning(&format!("Cannot cache {}: {err}", package_root.display()));
+        None
+    });
+    let stamp = build_stamp_path(package_root);
+    if !clean
+        && std::env::var("RBNX_BUILD_CLEAN").as_deref() != Ok("1")
+        && inputs
+            .as_ref()
+            .is_some_and(|hash| cache::matches(package_root, hash))
+    {
+        output::action("Cached", &manifest.package.name);
+        return Ok(());
+    }
     let build_body = manifest.build.trim();
     output::action(
         "Building",
         &format!("{} via manifest.build", manifest.package.name),
     );
-    run_build_shell(package_root, build_body, clean)?;
+    let clear_stamp = || match fs::remove_file(&stamp) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    clear_stamp()?;
+    if let Err(error) = run_build_shell(package_root, build_body, clean) {
+        // Some package scripts touch the stamp before the final check.
+        clear_stamp()?;
+        return Err(error);
+    }
     fs::create_dir_all(package_root.join(RBNX_BUILD_DIR))?;
-    fs::write(build_stamp_path(package_root), "").with_context(|| {
-        format!(
-            "Failed to write {}",
-            build_stamp_path(package_root).display()
-        )
-    })?;
+    let key = inputs
+        .map(|hash| {
+            cache::fingerprint(package_root, hash).unwrap_or_else(|err| {
+                output::warning(&format!("Cannot cache {}: {err}", package_root.display()));
+                String::new()
+            })
+        })
+        .unwrap_or_default();
+    fs::write(&stamp, key).with_context(|| format!("Failed to write {}", stamp.display()))?;
     output::success(&format!(
         "Package '{}' build finished",
         manifest.package.name
@@ -64,6 +98,7 @@ pub fn build_local_package(
     path: &Path,
     clean: bool,
     manifest_override: Option<&str>,
+    source: Option<&Path>,
 ) -> Result<()> {
     let package_root = path
         .canonicalize()
@@ -74,10 +109,10 @@ pub fn build_local_package(
         detected.manifest.validate_and_summarize()?;
         return Ok(());
     }
-    build_local(&package_root, &detected.manifest, clean)
+    build_local(&package_root, &detected, clean, source)
 }
 
-pub async fn execute_local(path: PathBuf, clean: bool) -> Result<()> {
+pub async fn execute_local(path: PathBuf, clean: bool, source: Option<&Path>) -> Result<()> {
     let package_root = path
         .canonicalize()
         .with_context(|| format!("Failed to canonicalize package path {}", path.display()))?;
@@ -85,6 +120,6 @@ pub async fn execute_local(path: PathBuf, clean: bool) -> Result<()> {
         "Building",
         &format!("local package at {}", package_root.display()),
     );
-    build_local_package(&package_root, clean, None)?;
+    build_local_package(&package_root, clean, None, source)?;
     Ok(())
 }

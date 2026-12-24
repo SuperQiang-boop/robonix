@@ -1637,8 +1637,13 @@ fn check_prerequisites(
         output::warning(&format!(
             "{name}: not built — `rbnx build` should run before `rbnx boot`. building inline."
         ));
-        crate::cmd::build::build_local_package(pkg_path, false, manifest_ov.as_deref())
-            .with_context(|| format!("inline build of {name} at {} failed", pkg_path.display()))?;
+        crate::cmd::build::build_local_package(
+            pkg_path,
+            false,
+            manifest_ov.as_deref(),
+            robonix_source_path,
+        )
+        .with_context(|| format!("inline build of {name} at {} failed", pkg_path.display()))?;
     }
     Ok(())
 }

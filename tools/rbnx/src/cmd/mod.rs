@@ -15,6 +15,7 @@ mod ask;
 mod auth;
 pub(crate) mod boot_watchdog;
 mod build;
+mod build_cache;
 mod chat;
 mod check_remotes;
 mod clean;
