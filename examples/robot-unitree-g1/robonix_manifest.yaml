@@ -11,8 +11,16 @@ catalog:
     - Origamii520 <zxq13204030517@163.com>
 
 env:
-  # Deployment root — "." when running locally (no external deploy dir).
-  ROBONIX_DEPLOY_DIR: "/home/szh/robonix/examples/robot-unitree-g1"
+  # These builds keep their generated interfaces and ROS workspaces under rbnx-build.
+  RBNX_BUILD_CACHE: >-
+    robonix.primitive.robot_description
+    robonix.primitive.livox.mid360.imu
+    robonix.primitive.livox.mid360.lidar
+    robonix.primitive.intel.realsense_d435i.camera
+    robonix.skill.unitree.g1.arm_actions
+
+  # Top-level env values expand together, so each path uses the source root.
+  ROBONIX_DEPLOY_DIR: "${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1"
 
   ROBONIX_GREETING_STATE_PATH: /data/robonix/examples/robot-unitree-g1/data/greeting_state.json
   # Same file used by the local frontend's Audio menu; reread before each greeting capture.
@@ -41,9 +49,9 @@ env:
   MAPPING_MAPS_DIR: /home/szh/robonix/examples/robot-unitree-g1/third_party/service-map-rbnx/rbnx-build/data/maps
 
   # Scene data directories
-  SCENE_OBJECT_MEMORY_DB: ${ROBONIX_DEPLOY_DIR}/rbnx-build/data/scene/objects.db
-  SCENE_GRAPH_CACHE_DIR: ${ROBONIX_DEPLOY_DIR}/rbnx-build/data/scene/graph
-  SCENE_ANNOTATIONS_DIR: ${ROBONIX_DEPLOY_DIR}/rbnx-build/data/scene/annotations
+  SCENE_OBJECT_MEMORY_DB: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/rbnx-build/data/scene/objects.db
+  SCENE_GRAPH_CACHE_DIR: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/rbnx-build/data/scene/graph
+  SCENE_ANNOTATIONS_DIR: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/rbnx-build/data/scene/annotations
 
   # Hosts — bind to 127.0.0.1 when the robot has a separate control network;
   # change to 0.0.0.0 when running on a Jetson attached to the operator network.
@@ -53,9 +61,19 @@ env:
   SCENE_WEB_HOST: 127.0.0.1
 
   ROBONIX_SCENE_ROS_DISTRO: humble
+  ROBONIX_SCENE_WAIT_FOR_MAPPING: "1"
+  G1_LIDAR_CPUSET: auto
+  ROBONIX_SCENE_CPUSET: auto
+  SCENE_DUALMAP_WARMUP: "1"
+  ROBONIX_SCENE_PREBUILT: ghcr.io/superqiang-boop/robonix/scene
+  ROBONIX_NAV2_PREBUILT: ghcr.io/superqiang-boop/robonix/nav2
+  # Keep mapping bursts from starving the Mid360 and Point-LIO callbacks.
+  ROBONIX_MAPPING_CPUS: "2"
 
-  # The G1 is CPU-only (no NVIDIA GPU in the torso). Force CPU backends
-  # for Scene and any inference pipelines.
+  # Leave CPU and memory headroom for Point-LIO and RTAB-Map.
+  SCENE_DETECT_PERIOD_S: "3"
+  ROBONIX_SCENE_CPUS: "2"
+  ROBONIX_SCENE_MEMORY: "6g"
   ROBONIX_FORCE_CPU: "0"
   SCENE_CG_FORCE_CPU: "0"
 
@@ -66,11 +84,11 @@ env:
 
   # Cache directories inside the deployment so model weights never touch
   # a global user home that would be absent from the deployable artifact.
-  XDG_CACHE_HOME: ${ROBONIX_DEPLOY_DIR}/.cache/xdg
-  MODELSCOPE_CACHE: ${ROBONIX_DEPLOY_DIR}/.cache/modelscope
-  MODELSCOPE_CREDENTIALS_PATH: ${ROBONIX_DEPLOY_DIR}/.cache/modelscope/credentials
-  HF_HOME: ${ROBONIX_DEPLOY_DIR}/.cache/huggingface
-  TORCH_HOME: ${ROBONIX_DEPLOY_DIR}/.cache/torch
+  XDG_CACHE_HOME: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/.cache/xdg
+  MODELSCOPE_CACHE: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/.cache/modelscope
+  MODELSCOPE_CREDENTIALS_PATH: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/.cache/modelscope/credentials
+  HF_HOME: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/.cache/huggingface
+  TORCH_HOME: ${ROBONIX_SOURCE_PATH}/examples/robot-unitree-g1/.cache/torch
 
   # Dashboard port
   G1_DASHBOARD_PORT: "28080"
@@ -100,17 +118,6 @@ system:
     provider_id: soma
     robot_yaml: ${ROBONIX_DEPLOY_DIR}/soma.yaml
     log: info
-  scene:
-    log: info
-    web_host: 0.0.0.0
-    web_port: 50107
-    sensor_providers:
-      rgb: realsense_camera
-      depth: realsense_camera
-      intrinsics: realsense_camera
-      camera_extrinsics: realsense_camera
-    # Valid detection rounds missing an in-view, unobstructed object before removal.
-    SCENE_CG_MISSING_DETECTIONS: 3
 
 primitive:
   # ============================================================
@@ -363,6 +370,21 @@ service:
       default_speaker_provider_id: g1_audio
       wake_words: ["小罗"]
       wake_word_threshold: 0.10
+
+  # System packages start before Mapping. Start Scene last so its models
+  # load only after the map and odometry transforms are available.
+  - name: scene
+    path: ${ROBONIX_SOURCE_PATH}/system/scene
+    config:
+      log: info
+      web_host: 0.0.0.0
+      web_port: 50107
+      sensor_providers:
+        rgb: realsense_camera
+        depth: realsense_camera
+        intrinsics: realsense_camera
+        camera_extrinsics: realsense_camera
+      SCENE_CG_MISSING_DETECTIONS: 3
 
   # - name: face_recognition
   #   path: ./services/face_recognition

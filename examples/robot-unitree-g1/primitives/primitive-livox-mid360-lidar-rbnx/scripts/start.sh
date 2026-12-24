@@ -20,4 +20,10 @@ if ROBONIX_API="$(rbnx path robonix-api 2>/dev/null)"; then
 fi
 
 export PYTHONPATH="$PKG/rbnx-build/codegen/proto_gen:${PYTHONPATH:-}"
+if [[ "${G1_LIDAR_CPUSET:-}" == auto ]]; then
+    G1_LIDAR_CPUSET=$(/usr/bin/python3 "$ROBONIX_SOURCE_PATH/scripts/scene_cpuset.py" lidar)
+fi
+if [[ -n "${G1_LIDAR_CPUSET:-}" ]]; then
+    taskset -pc "$G1_LIDAR_CPUSET" "$$"
+fi
 exec /usr/bin/python3 -m mid360_driver.main

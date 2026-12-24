@@ -163,6 +163,26 @@ def _validate_config(config: dict) -> None:
             raise ValueError(f"{key} must be between {minimum} and {maximum}")
 
 
+def _daemon_listening(pid: int, socket_path: str) -> bool:
+    """Check Linux listener ownership without taking the adapter's only connection."""
+    proc = Path("/proc") / str(pid)
+    with (proc / "net/unix").open(errors="surrogateescape") as sockets:
+        for line in sockets:
+            fields = line.rstrip("\n").split(maxsplit=7)
+            if len(fields) != 8 or fields[7] != socket_path:
+                continue
+            # SO_ACCEPTCON on a SOCK_SEQPACKET socket.
+            if fields[3:5] != ["00010000", "0005"]:
+                continue
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) == f"socket:[{fields[6]}]":
+                        return True
+                except FileNotFoundError:
+                    continue  # Another daemon thread closed this descriptor.
+    return False
+
+
 @g1_chassis.on_init
 def initialize(config):
     """Start daemon + adapter, wait for odometry, then declare topics."""
@@ -208,21 +228,23 @@ def initialize(config):
         _stop_processes()
         return Err(f"failed to start G1 SDK daemon: {error}")
 
-    # Wait for daemon to bind the socket (up to 3s)
+    daemon = _processes[0]
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if os.path.exists(socket_path):
-            break
+        code = daemon.poll()
+        if code is not None:
+            _stop_processes()
+            return Err(f"g1_loco_daemon exited with code {code}; see sdk-daemon.log")
+        try:
+            if _daemon_listening(daemon.pid, socket_path):
+                break
+        except OSError as error:
+            _stop_processes()
+            return Err(f"cannot check G1 daemon listener: {error}")
         time.sleep(0.1)
-
-    if not os.path.exists(socket_path):
+    else:
         _stop_processes()
-        return Err("g1_loco_daemon did not create socket within 3s")
-
-    if _processes[0].poll() is not None:
-        code = _processes[0].returncode
-        _stop_processes()
-        return Err(f"g1_loco_daemon exited with code {code}")
+        return Err(f"g1_loco_daemon did not listen on {socket_path} within 3s; see sdk-daemon.log")
 
     # Start ROS2 adapter (daemon env already has G1_IPC_SOCKET)
     try:
@@ -253,7 +275,7 @@ def initialize(config):
         code = _processes[-1].poll()
         _stop_processes()
         if code is not None:
-            return Err(f"adapter exited during startup with code {code}")
+            return Err(f"adapter exited during startup with code {code}; see rbnx-build/data/adapter.log")
         return Deferred("No real G1 odometry received within 10s; check SDK state and adapter diagnostics")
 
     # Check adapter didn't crash

@@ -1,1 +1,3 @@
 .cache
+/data/corridor-*/
+/.g1-boot-*.yaml

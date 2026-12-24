@@ -21,17 +21,80 @@ Unitree G1 bipedal humanoid robot deployment for Robonix semantic navigation.
 git clone https://github.com/unitreerobotics/unitree_sdk2.git third_party/unitree_sdk2
 git -C third_party/unitree_sdk2 checkout 9754cd1
 
-# 2. Build
+# 2. Build locally and prepare the NX once.
 bash build.sh
+bash scripts/build_point_lio.sh --nx
 
-# 3. Boot with motion disabled for the first run. `start.sh --no-motion`
-#    switches to robonix_manifest.no-motion.yaml, which this repository does not
-#    carry: either add that copy or set G1_ALLOW_MOTION: "false" in the manifest
-#    before booting.
-bash start.sh
+# 3. Keep G1 stationary. Disable SDK walking and arm actions for the first check.
+bash start.sh --no-motion
 
-# 4. Boot with motion (after operator confirms)
+# 4. Stop the test deployment before starting with the manifest's motion settings.
 bash start.sh
+```
+
+## Point-LIO navigation
+
+The G1 launcher runs the Point-LIO estimator on `unitree@192.168.123.164` over passwordless SSH. The laptop keeps the Mid360 driver, cloud conversion, Atlas registration, odometry checks and TF publisher. Fast DDS carries `/point_lio/cloud` and `/livox/imu` to the NX and `/point_lio/imu_odom` back. Point-LIO preserves sensor timestamps. Keep the hosts synchronized for other data such as camera frames.
+
+Run `bash scripts/build_point_lio.sh --nx` after changing the estimator revision. The laptop sends the current launcher on each start. It uses the NX's existing `fast_lio_buildenv:humble-arm64-20260723` Docker image and `~/robonix-point-lio`. Its Fast DDS profile uses the laptop's `$HOME/fastdds_whitelist.xml` with the wired address changed from `192.168.123.100` to `192.168.123.164`. Both sides use the laptop's ROS domain. A separate thread sends heartbeats every 0.5 seconds. The NX stops Point-LIO on SSH EOF or after 35 seconds of silence.
+
+If the NX is unavailable, stop the deployment and run `G1_POINT_LIO_SSH='' bash start.sh --no-motion` for the local estimator. There is no automatic switch during navigation. The standalone comparison script defaults to local execution.
+
+Both `rbnx boot` and `bash start.sh` use the manifest's `G1_LIDAR_CPUSET: auto` and `ROBONIX_SCENE_CPUSET: auto`. With at least four available physical cores, the launch scripts assign the last two to the Scene container and the rest to Livox and the local Point-LIO adapter. Sibling threads stay together. Check the CPU lists in `rbnx-boot/logs/{mid360_lidar,g1_lio_odom,scene}.log`. With fewer cores or missing topology, the scripts leave affinity unchanged. `bash start.sh --no-scene` skips the split.
+
+After Mapping is ready, Scene warms up its CUDA models in stages before processing camera frames. Check `rbnx-boot/logs/scene.log` for each warmup duration. To test with motion disabled, run `bash start.sh --no-motion` after stopping the existing deployment.
+
+G1 limits the mapping container to two CPUs using `ROBONIX_MAPPING_CPUS` (a positive integer). RTAB-Map runs dictionary updates and sensor compression without parallel workers. Check `rbnx-boot/logs/mapping.log` for slower map updates under load.
+
+During navigation, Point-LIO skips duplicate and out-of-order scans and scans more than 0.5 seconds from ROS time. After two seconds without an estimate, the adapter withholds odometry and TF until three fresh poses arrive at most 250 ms apart. Each must be within 20 cm and 0.25 rad of the last published pose, with steps at most 8 cm and 0.12 rad. The adapter stops after 30 seconds without a verified pose. Check localization before resuming motion after an interruption. Timeout logs include the longest event loop interval since the last estimate and the number of discovered publishers. A discovered publisher may be silent.
+
+G1 runs Scene detection at most once every three seconds. The Scene container gets a quota of two CPUs and 6 GiB of RAM with no swap. This leaves more resources available for Point-LIO during inference. To check peak memory during a run on a cgroup v2 host, use `docker exec robonix_scene cat /sys/fs/cgroup/memory.peak` (bytes). Adjust `ROBONIX_SCENE_MEMORY` in `robonix_manifest.yaml` if needed.
+
+G1 starts Scene last so model loading begins after Mapping has published a grid and the `map → odom → base_footprint` transforms have stayed within 0.5 seconds of ROS time for five seconds. If the check times out after 30 seconds, inspect `rbnx-boot/logs/scene.log`. Mapping can continue without Scene.
+
+To check mapping without Scene inference, stop the deployment and run `bash start.sh --no-scene --no-motion`. Only Scene uses RGB-D for perception. If Point-LIO times out, check `rbnx-boot/logs/g1_lio_odom.log` for the last IMU, forwarded cloud and odometry sample ages and the time between event loop iterations.
+
+The deployment starts `g1_lio_odom` after the Mid360 and mount transforms. RTAB-Map and Nav2 resolve its `/point_lio/odom` through Atlas. Point-LIO publishes `odom → base_footprint` and RTAB-Map publishes `map → odom`. The SDK continues publishing `/odom` for the velocity guard. Keep the standalone comparison script stopped during normal navigation.
+
+On Ubuntu 22.04 with ROS 2 Humble, install the usual ROS build tools, PCL ROS, Python development headers, NumPy and SciPy. The first build fetches a pinned [Point-LIO ROS 2 revision](https://github.com/dfloreaa/point_lio_ros2/tree/a8e2d0d5090af97ead8dd4fac3d37cf3dbb33ff7) into `rbnx-build/point_lio`. To update an existing deployment, run `bash packages/g1_lio_odom/scripts/build.sh` before restarting.
+
+While stationary, check that `rbnx caps -v` shows `g1_lio_odom` active. In a terminal using the deployment's ROS domain and Fast DDS profile, check for one publisher on `ros2 topic info /point_lio/odom` and a continuous transform with `ros2 run tf2_ros tf2_echo odom base_footprint`. Inspect `rbnx logs -t g1_lio_odom` if startup fails. Estimator exit stops the stream. Switching sources requires a clean restart and a check of the map pose.
+
+## Compare corridor odometry with Point-LIO
+
+Stop the deployment and restart with `bash start.sh --icp --no-motion` for three-way testing. This selects RTAB-Map's ICP odometry for navigation. The launch flags write a local manifest beside the original. In a second terminal with the deployment's DDS settings, run the standalone comparison. Its TF stays on `/point_lio/tf`.
+
+```bash
+source /opt/ros/humble/setup.bash
+/usr/bin/python3 scripts/point_lio.py
+```
+
+Start with G1 stationary and facing down the corridor. Wait for the first line showing SDK, ICP and Point-LIO. In another terminal with the same ROS and DDS settings, start the recorder.
+
+```bash
+/usr/bin/python3 scripts/corridor.py
+```
+
+Keep G1 still until the recorder prints `Ready`. Walk one supervised pass by remote control. Once two estimates show over 20 cm of motion, standing still for four seconds ends the recording. A long pause ends the pass too. The recorder matches the three sources within 50 ms and marks the bag about once per second. It stops after 15 minutes or when less than 2 GiB of disk space remains.
+
+Open `data/corridor-*/comparison.csv`. The report interpolates all three estimates at common times in the second before each mark. Each source uses its own starting position and heading. Compare `forward_m` and `lateral_m` at the same `elapsed_s`. The range of the three forward estimates (`spread_m`) measures disagreement. All three can share an error.
+
+For a test without a tape measure, return to the same floor mark and heading without a long pause at the turn. The final `net_xy_m` then measures how far each estimate missed the start. Errors on the two legs can cancel.
+
+Pass `--manual` to enter known distances in metres, starting with `0` and ending with `q`, for absolute errors in `errors.csv`. Pass a recorded directory to regenerate its report. Ctrl-C in the Point-LIO terminal stops the estimator.
+
+The adapter expects raw 10 Hz `/scanner/cloud` in `mid360_upright` with absolute nanosecond timestamps, and `/livox/imu` in `livox_frame` with acceleration in g. It uses the nominal fixed mount in the G1 URDF. Waist motion and displacement accuracy require hardware validation. To investigate missing map corrections, also record the camera inputs and check RTAB-Map synchronization warnings.
+
+Run the synthetic tests after building, with the deployment stopped or in another domain.
+
+```bash
+/usr/bin/python3 -B -m unittest discover -s tests -p test_corridor.py -v
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=176 /usr/bin/python3 -B -m unittest discover -s tests -p test_point_lio.py -v
+
+# Reserve domain 176 for synthetic sensor data on both hosts.
+G1_POINT_LIO_SSH=unitree@192.168.123.164 ROS_DOMAIN_ID=176 ROS_LOCALHOST_ONLY=0 \
+  FASTRTPS_DEFAULT_PROFILES_FILE="$HOME/fastdds_whitelist.xml" RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  /usr/bin/python3 -B -m unittest discover -s tests -p test_point_lio.py -v
 ```
 
 ## RViz lidar display range
@@ -240,9 +303,8 @@ subscriber and can increase network load. If rates fall after boot, compare
 UDP `RcvbufErrors` and IP `ReasmFails` in `/proc/net/snmp` over the same interval;
 their cumulative totals alone cannot identify the current fault.
 
-This deployment currently maps from LiDAR and IMU (`rtabmap_inputs`), so
-camera reception alone does not establish that mapping works. Check
-`/scanner/cloud`, `/livox/imu`, and `base_footprint -> livox_frame` TF.
+Mapping uses the Mid360 lidar, IMU and Point-LIO odometry. RGB-D loop closures are disabled to reduce laptop load. Keep the external camera clock synchronized with the lidar host so Scene can match images with poses. Check `/scanner/cloud`, `/livox/imu`, `/point_lio/odom` and the `map → odom → base_footprint` TF chain.
+
 Scene's spatial detections also require the camera TF to join the robot tree:
 the external camera driver's `camera_link` must connect to the URDF's
 `d435_link` using the verified mount convention. With `launch_realsense: false`,
@@ -378,7 +440,7 @@ from the G1 graph when using this bridge.
 
 - **g1_chassis** — Guarded locomotion primitive with 300 ms watchdog, velocity clamping, and motion gating.
 - **mid360_lidar / mid360_imu** — Head-mounted Livox Mid-360 3D LiDAR and IMU (UDP direct read).
-- **realsense_camera** — Head-mounted Intel RealSense D435i depth camera for RGB-D mapping.
+- **realsense_camera** — Head-mounted Intel RealSense D435i depth camera for Scene.
 - **mapping** — RTAB-Map with Mid-360 LiDAR + Realsense depth fusion.
 - **nav2** — Nav2 with bipedal-safe scan projection (tall torso clearance).
 - **speech** — FunASR wake-word detection + Azure TTS.

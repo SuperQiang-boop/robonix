@@ -1,8 +1,11 @@
 """Offline checks for external-odometry ownership and the conservative Nav2 profile."""
 import importlib.util
 import math
+import os
 from pathlib import Path
+import socket
 import sys
+import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -152,27 +155,45 @@ class DeploymentTest(unittest.TestCase):
                 "network_interface": "lo", "allow_motion": "${G1_ALLOW_MOTION}",
             })
 
+    def test_daemon_must_own_a_listening_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "g1.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as stale:
+                stale.bind(path)
+                stale.listen(1)
+            self.assertFalse(self.provider._daemon_listening(os.getpid(), path))
+            os.unlink(path)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+                server.bind(path)
+                self.assertFalse(self.provider._daemon_listening(os.getpid(), path))
+                server.listen(1)
+                self.assertTrue(self.provider._daemon_listening(os.getpid(), path))
+                server.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    server.accept()
+
     def test_adapter_start_failure_cleans_up_daemon(self):
         """Check partial startup failure returns diagnostics and rolls back owned processes."""
-        daemon = SimpleNamespace(poll=lambda: None)
+        daemon = SimpleNamespace(pid=123, poll=lambda: None)
         with patch.dict("os.environ", {"G1_ALLOW_MOTION": "false", "G1_IPC_SOCKET": "/tmp/g1-test.sock"}), \
                 patch.object(self.provider, "_is_executable", return_value=True), \
                 patch.object(self.provider.os, "makedirs"), \
-                patch.object(self.provider.os.path, "exists", return_value=True), \
+                patch.object(self.provider, "_daemon_listening", side_effect=[False, True]) as ready, \
                 patch.object(self.provider, "_stop_processes", side_effect=self.provider._processes.clear) as stop, \
                 patch.object(self.provider.g1_chassis, "spawn", side_effect=[daemon, OSError("adapter missing")], create=True):
             result = self.provider.initialize({"network_interface": "lo"})
         self.assertIn("adapter missing", result[0])
+        self.assertEqual(ready.call_count, 2)
         self.assertEqual(stop.call_count, 2)
         self.assertFalse(self.provider._processes)
 
     def test_no_state_does_not_declare_ready_contracts(self):
         """A discovered publisher without a real odometry message must not pass readiness."""
-        process = SimpleNamespace(poll=lambda: None)
+        process = SimpleNamespace(pid=123, poll=lambda: None)
         with patch.dict("os.environ", {"G1_ALLOW_MOTION": "false", "G1_IPC_SOCKET": "/tmp/g1-test.sock"}), \
                 patch.object(self.provider, "_is_executable", return_value=True), \
                 patch.object(self.provider.os, "makedirs"), \
-                patch.object(self.provider.os.path, "exists", return_value=True), \
+                patch.object(self.provider, "_daemon_listening", return_value=True), \
                 patch.object(self.provider, "_stop_processes", side_effect=self.provider._processes.clear), \
                 patch.object(self.provider.g1_chassis, "spawn", return_value=process, create=True), \
                 patch.object(self.provider.g1_chassis, "wait_for_topic", return_value=False, create=True), \
