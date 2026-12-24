@@ -1,0 +1,14 @@
+manifestVersion: 1
+
+package:
+  name: robonix.primitive.unitree.g1.lio_odom
+  version: 0.1.0
+  description: G1 planar odometry from the Mid360 and Point-LIO
+  license: Apache-2.0
+  tags: [primitive, unitree, g1, odometry, ros2]
+
+build: bash scripts/build.sh
+start: bash scripts/start.sh
+
+capabilities:
+  - name: robonix/primitive/chassis/odom

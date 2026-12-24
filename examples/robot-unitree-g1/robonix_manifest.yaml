@@ -129,7 +129,7 @@ primitive:
       state_topic: rt/odommodestate
       odom_publish_rate_hz: 50.0
       state_timeout_s: 0.15
-      publish_odom_tf: true
+      publish_odom_tf: false
       joint_state_topic: /joint_states
       odom_frame: odom
       base_frame: base_footprint
@@ -203,6 +203,14 @@ primitive:
       imu_topic: /livox/imu
       sentinel_timeout_s: 45.0
 
+  - name: g1_lio_odom
+    path: ${ROBONIX_DEPLOY_DIR}/packages/g1_lio_odom
+    config:
+      # The lidar capability exposes the gravity-aligned cloud. Point-LIO needs raw returns.
+      lidar_topic: /scanner/cloud
+      sensor_providers:
+        imu: mid360_imu
+
   - name: realsense_camera
     path: ${ROBONIX_DEPLOY_DIR}/primitives/primitive-intel-realsense_d435i-camera-rbnx
     config:
@@ -259,7 +267,7 @@ primitive:
 
 service:
   # ============================================================
-  # Mapping — RTAB-Map 3D mapping with Mid-360 LiDAR + depth fusion.
+  # Mapping — RTAB-Map with Mid360 and Point-LIO.
   # ============================================================
   - name: mapping
     path: ${ROBONIX_DEPLOY_DIR}/services/service-map-rbnx
@@ -277,24 +285,22 @@ service:
       dense_scan_refine_neighbors: true
       params_file: config/rtabmap_params.yaml
       rtabmap_params:
+        Kp/Parallelized: false
+        Mem/CompressionParallelized: false
         Reg/Strategy: 1
         Reg/Force3DoF: true
-        # NeighborLinkRefining and ICP motion limits come from params_file.
-        # 0.10 motion limits caused ICP rejection and stalled odom TF during the
-        # G1 run. 2026-11-20: lidar proximity re-enabled so map->odom corrects
-        # leg-odometry drift in corridors (odom->base_footprint is unchanged).
+        # RTAB-Map still uses ICP for graph registration and map corrections.
         RGBD/ProximityBySpace: true
         RGBD/ProximityPathMaxNeighbors: 1
         Icp/PointToPlane: true
         Icp/PointToPlaneMinComplexity: 0.02
         Icp/PointToPlaneLowComplexityStrategy: 1
+      # Leave camera processing to Scene on the G1 laptop.
       rtabmap_inputs: [lidar, imu, odom]
       sensor_providers:
         lidar3d: mid360_lidar
         imu: mid360_imu
-        odom: g1_chassis
-        # rgb: realsense_camera
-        # depth: realsense_camera
+        odom: g1_lio_odom
 
   # ============================================================
   # Navigation 2 — bipedal-safe Nav2 with height-aware scan projection
@@ -310,10 +316,8 @@ service:
       velocity_output_topic: /cmd_vel
       use_sim_time: false
       action_wait_s: 90.0
-      topic_remap:
-        odom: /odom
       provider_ids:
-        odom: g1_chassis
+        odom: g1_lio_odom
         map: mapping
         scan_cloud: mid360_lidar
       scan_projection:

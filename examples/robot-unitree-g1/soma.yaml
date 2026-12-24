@@ -103,7 +103,11 @@ robot:
             - { path: robonix/primitive/chassis/twist_in,
                 description: "Guarded canonical Nav2 velocity input." }
             - { path: robonix/primitive/chassis/odom,
-                description: "SDK2 base controller odometry + TF." }
+                description: "SDK2 odometry for chassis feedback." }
+        - provider_id: g1_lio_odom
+          capabilities:
+            - { path: robonix/primitive/chassis/odom,
+                description: "Point-LIO navigation odometry and odom to base_footprint TF." }
 
       components:
         # ----- Head: Mid-360 LiDAR + IMU + RealSense D435i -----
@@ -216,7 +220,7 @@ description:
     head-mounted Livox Mid-360 LiDAR, Intel RealSense D435i RGB-D camera,
     and dual arms for indoor navigation and semantic mapping.
   can_do:
-    - "Publish SDK2 locomotion state, odometry, TF, and joint states."
+    - "Publish SDK2 locomotion and joint states and Point-LIO navigation odometry."
     - "Read head-mounted Mid-360 3D LiDAR and RealSense D435i RGB-D camera."
     - "Build a map with RTAB-Map, localize, and navigate with Nav2."
     - "Navigate to verified Chinese semantic landmarks."

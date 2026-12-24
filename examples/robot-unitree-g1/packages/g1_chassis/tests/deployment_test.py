@@ -38,15 +38,19 @@ class DeploymentTest(unittest.TestCase):
         """Verify mapping cannot accidentally fall back to its internal ICP odometry."""
         mapping = self.configs["mapping"]
         profiles = load_module("g1_test_profiles", ROOT / "services/service-map-rbnx/src/mapping_rbnx/profiles.py")
-        selected = profiles.select_rtabmap_inputs(mapping["rtabmap_inputs"], {
-            "lidar_topic": "/livox/lidar", "imu_topic": "/livox/imu", "odom_topic": "/odom",
-        })
-        self.assertEqual(selected["odom_topic"], "/odom")
-        self.assertEqual(mapping["sensor_providers"]["odom"], "g1_chassis")
-        self.assertTrue(self.configs["g1_chassis"]["publish_odom_tf"])
+        sensors = {"lidar_topic": "/scanner/cloud_aligned", "imu_topic": "/livox/imu",
+                   "rgb_topic": "/rgb", "depth_topic": "/depth"}
+        with self.assertRaisesRegex(RuntimeError, "odom input"):
+            profiles.select_rtabmap_inputs(mapping["rtabmap_inputs"], sensors)
+        sensors["odom_topic"] = "/point_lio/odom"
+        selected = profiles.select_rtabmap_inputs(mapping["rtabmap_inputs"], sensors)
+        self.assertEqual(selected["odom_topic"], "/point_lio/odom")
+        self.assertEqual(mapping["sensor_providers"]["odom"], "g1_lio_odom")
+        self.assertFalse(self.configs["g1_chassis"]["publish_odom_tf"])
+        self.assertEqual(self.configs["g1_lio_odom"]["lidar_topic"], "/scanner/cloud")
         nav = self.configs["nav2"]
-        self.assertEqual(nav["provider_ids"]["odom"], "g1_chassis")
-        self.assertEqual(nav["topic_remap"]["odom"], "/odom")
+        self.assertEqual(nav["provider_ids"]["odom"], mapping["sensor_providers"]["odom"])
+        self.assertNotIn("odom", nav.get("topic_remap", {}))
 
     def test_mppi_timing_and_speed_envelope(self):
         """Verify controller sampling matches its loop and never expands chassis limits."""
