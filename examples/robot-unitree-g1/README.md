@@ -32,6 +32,45 @@ bash start.sh --no-motion
 bash start.sh
 ```
 
+## Upgrade an existing G1 deployment
+
+Stop the old deployment before rebuilding. **Use `--no-motion` for the first boot.** The shipped [manifest](robonix_manifest.yaml) enables walking and arm actions. If you have a local `robonix_manifest.no-motion.yaml`, update it too. The launcher uses that file instead of the main manifest when you pass `--no-motion`.
+
+### What to change
+
+The checked-in manifest already includes the new wiring. If you maintain a local copy, start from the updated manifest and carry over your hardware settings and data paths.
+
+| Previous deployment | Change for this release |
+|---|---|
+| SDK odometry supplied navigation and TF | Add `g1_lio_odom` from [packages/g1_lio_odom](packages/g1_lio_odom/) and update [soma.yaml](soma.yaml). Set `g1_chassis.config.publish_odom_tf: false`. Keep the chassis running for SDK feedback and diagnostics. |
+| Mapping and Nav2 used `g1_chassis` for odometry | Set Mapping's `sensor_providers.odom` and Nav2's `provider_ids.odom` to `g1_lio_odom`. Remove Nav2's `topic_remap.odom: /odom`. Keep `rtabmap_inputs: [lidar, imu, odom]`. |
+| Scene started under `system.scene` | Move Scene to the end of the `service` list and set `ROBONIX_SCENE_WAIT_FOR_MAPPING: "1"`. Remove the old entry to avoid starting Scene twice. |
+| Local builds on every run | Update `rbnx` for [build caching](../../tools/rbnx/README.md). Review `RBNX_BUILD_CACHE`. Remove `ROBONIX_NAV2_PREBUILT` and `ROBONIX_SCENE_PREBUILT` if you prefer local image builds. |
+| Existing saved maps | Keep `MAPPING_MAPS_DIR` pointed at the directory containing your map IDs. A wrong path can create an empty library. Back up the directory before rebuilding. Existing RTAB-Map databases with a saved occupancy grid can be [edited as copies](services/service-map-rbnx/README.md#web-ui-live-map--runtime-map-ops) without remapping. |
+
+Check `G1_NETWORK_INTERFACE` and `FASTRTPS_DEFAULT_PROFILES_FILE` against the laptop's wired interface and DDS profile. For NX builds, [build_point_lio.sh](scripts/build_point_lio.sh) reads `$HOME/fastdds_whitelist.xml`. Check the SSH target and both wired addresses in [Point-LIO navigation](#point-lio-navigation) before running it.
+
+### Rebuild and verify
+
+Run these commands from the repository root with the existing SDK checkout and the [Point-LIO prerequisites](#point-lio-navigation) installed.
+
+```bash
+cargo install --force --path tools/rbnx --bin rbnx
+cd examples/robot-unitree-g1
+bash build.sh
+```
+
+Choose one launch path from the G1 directory.
+
+| Estimator | First boot |
+|---|---|
+| NX over SSH (default) | Run `bash scripts/build_point_lio.sh --nx` once, then `bash start.sh --no-motion`. |
+| Local laptop | Run `G1_POINT_LIO_SSH='' bash start.sh --no-motion`. Keep the empty override on subsequent local starts. |
+
+With the robot stationary, use a second terminal on the same ROS domain and DDS profile. Confirm that `rbnx caps -v` shows `g1_lio_odom` active and `ros2 topic info /point_lio/odom` reports one publisher. Check both TF links with `ros2 run tf2_ros tf2_echo odom base_footprint` and `ros2 run tf2_ros tf2_echo map odom`. Stop each check with Ctrl+C.
+
+Open the [Mapping UI](http://127.0.0.1:8091/) and check **Library** for your saved maps. Load the intended map and verify the robot pose. If Scene times out, check `rbnx-boot/logs/scene.log` and the TF links before enabling motion.
+
 ## Point-LIO navigation
 
 The G1 launcher runs the Point-LIO estimator on `unitree@192.168.123.164` over passwordless SSH. The laptop keeps the Mid360 driver, cloud conversion, Atlas registration, odometry checks and TF publisher. Fast DDS carries `/point_lio/cloud` and `/livox/imu` to the NX and `/point_lio/imu_odom` back. Point-LIO preserves sensor timestamps. Keep the hosts synchronized for other data such as camera frames.
@@ -56,7 +95,7 @@ To check mapping without Scene inference, stop the deployment and run `bash star
 
 The deployment starts `g1_lio_odom` after the Mid360 and mount transforms. RTAB-Map and Nav2 resolve its `/point_lio/odom` through Atlas. Point-LIO publishes `odom → base_footprint` and RTAB-Map publishes `map → odom`. The SDK continues publishing `/odom` for the velocity guard. Keep the standalone comparison script stopped during normal navigation.
 
-On Ubuntu 22.04 with ROS 2 Humble, install the usual ROS build tools, PCL ROS, Python development headers, NumPy and SciPy. The first build fetches a pinned [Point-LIO ROS 2 revision](https://github.com/dfloreaa/point_lio_ros2/tree/a8e2d0d5090af97ead8dd4fac3d37cf3dbb33ff7) into `rbnx-build/point_lio`. To update an existing deployment, run `bash packages/g1_lio_odom/scripts/build.sh` before restarting.
+On Ubuntu 22.04 with ROS 2 Humble, install the usual ROS build tools, PCL ROS, Python development headers, NumPy and SciPy. The first build fetches a pinned [Point-LIO ROS 2 revision](https://github.com/dfloreaa/point_lio_ros2/tree/a8e2d0d5090af97ead8dd4fac3d37cf3dbb33ff7) into `rbnx-build/point_lio`. For an existing installation, follow the [upgrade steps](#upgrade-an-existing-g1-deployment).
 
 While stationary, check that `rbnx caps -v` shows `g1_lio_odom` active. In a terminal using the deployment's ROS domain and Fast DDS profile, check for one publisher on `ros2 topic info /point_lio/odom` and a continuous transform with `ros2 run tf2_ros tf2_echo odom base_footprint`. Inspect `rbnx logs -t g1_lio_odom` if startup fails. Estimator exit stops the stream. Switching sources requires a clean restart and a check of the map pose.
 
@@ -269,10 +308,10 @@ Offline config checks: `python3 -B -m unittest discover -s tests -p test_deploym
 
 | Variable | Default | Description |
 |---|---|---|
-| `G1_NETWORK_INTERFACE` | `lo` | Ethernet interface to the G1 robot |
-| `G1_ALLOW_MOTION` | `false` | Enable motion commands (set `true` for supervised operation) |
+| `G1_NETWORK_INTERFACE` | `enp7s0` | Set this to the laptop's wired interface to the G1 |
+| `G1_ALLOW_MOTION` | `true` in the manifest | Use `--no-motion` to disable SDK walking and arm actions for startup checks |
 | `G1_MAP_ID` | — | Map identifier for the current environment |
-| `G1_MAP_MODE` | `localization` | `mapping` or `localization` |
+| `mapping.config.map_mode` | `mapping` | Set directly in the manifest or load a saved map for localization |
 | `SPEECH_BACKEND` | `local` | `local` (FunASR) or `tencent` (cloud ASR) |
 | `G1_DASHBOARD_PORT` | `8092` | Dashboard web UI port |
 
@@ -441,14 +480,15 @@ from the G1 graph when using this bridge.
 - **g1_chassis** — Guarded locomotion primitive with 300 ms watchdog, velocity clamping, and motion gating.
 - **mid360_lidar / mid360_imu** — Head-mounted Livox Mid-360 3D LiDAR and IMU (UDP direct read).
 - **realsense_camera** — Head-mounted Intel RealSense D435i depth camera for Scene.
-- **mapping** — RTAB-Map with Mid-360 LiDAR + Realsense depth fusion.
+- **g1_lio_odom** — Point-LIO odometry and the `odom → base_footprint` transform.
+- **mapping** — RTAB-Map with Mid-360 LiDAR, IMU and Point-LIO odometry.
 - **nav2** — Nav2 with bipedal-safe scan projection (tall torso clearance).
 - **speech** — FunASR wake-word detection + Azure TTS.
 - **g1_dashboard** — Operator web UI with camera stream, map, and navigation controls.
 
 ## Safety
 
-- Motion is **disabled by default**. Requires `G1_ALLOW_MOTION=true`.
+- The shipped manifest enables walking and arm actions. Run `bash start.sh --no-motion` for stationary checks.
 - 300 ms watchdog — missing cmd_vel triggers automatic StopMove.
 - Velocity limits clamped in the daemon (vx ≤ 1.0 m/s, ω ≤ 2.0 rad/s).
 - No grasp/IK pipeline — arms accept joint commands only.
