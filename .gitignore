@@ -53,6 +53,10 @@ rbnx-build/
 # rbnx deploy
 rbnx-deploy/
 
+# docker buildx state left by a local image build; machine-local cache, not
+# part of any deployment.
+.docker-build/
+
 # trae IDE
 .trae/
 target

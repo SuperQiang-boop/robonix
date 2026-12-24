@@ -17,11 +17,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# ── huawei apt + pypi (aliyun started returning 403 here) ───────────────────────────────────────────────────
+# ── apt + pypi mirrors (aliyun started returning 403 here) ──────────────────────────────────────────────────
+# Ubuntu/ports + pypi stay on Huawei (they work); the ROS 2 index goes to
+# TUNA because Huawei's /ros2/ubuntu Packages.gz has been stale for days
+# (size mismatch vs its Release file → apt aborts).
 RUN set -eux; \
     find /etc/apt/sources.list.d/ -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) -print0 \
       | xargs -0 -r sed -i --follow-symlinks \
-          -e 's|http://packages\.ros\.org/ros2/ubuntu|https://repo.huaweicloud.com/ros2/ubuntu|g' \
+          -e 's|http://packages\.ros\.org/ros2/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu|g' \
           -e 's|^Types: deb deb-src$|Types: deb|'; \
     if [ -f /etc/apt/sources.list ]; then \
         sed -i --follow-symlinks \

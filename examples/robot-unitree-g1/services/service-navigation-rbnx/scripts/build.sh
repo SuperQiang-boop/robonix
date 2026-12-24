@@ -45,11 +45,25 @@ case "$TARGET" in
             echo "[nav2/build] error: target $TARGET needs docker on PATH" >&2
             exit 1
         fi
-        DOCKER_BUILD_FLAGS=(--network=host --pull=false --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}")
+        prebuilt=""
+        if [[ "$TARGET" == x86-docker && "$(uname -m)" == x86_64 && "$CLEAN" != 1 &&
+              -n "${ROBONIX_NAV2_PREBUILT:-}" && -z "${ROBONIX_NAV2_ROS_BASE_IMAGE:-}" ]]; then
+            prebuilt="$ROBONIX_NAV2_PREBUILT:$(bash scripts/image_tag.sh)"
+            if docker image inspect "$prebuilt" >/dev/null 2>&1 || docker pull "$prebuilt"; then
+                echo "[nav2/build] using $prebuilt as $IMG"
+                docker tag "$prebuilt" "$IMG"
+            else
+                echo "[nav2/build] $prebuilt unavailable, building locally" >&2
+                prebuilt=""
+            fi
+        fi
+        if [[ -z "$prebuilt" ]]; then
+            DOCKER_BUILD_FLAGS=(--network=host --pull=false --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}")
             robonix_ensure_local_base_image "$ROS_BASE_IMAGE" "$UPSTREAM_ROS_BASE_IMAGE"
-        [[ "$CLEAN" == "1" ]] && DOCKER_BUILD_FLAGS+=(--no-cache)
-        echo "[nav2/build] docker build -f docker/Dockerfile -t $IMG"
-        docker build "${DOCKER_BUILD_FLAGS[@]}" -f docker/Dockerfile -t "$IMG" .
+            [[ "$CLEAN" == "1" ]] && DOCKER_BUILD_FLAGS+=(--no-cache)
+            echo "[nav2/build] docker build -f docker/Dockerfile -t $IMG"
+            docker build "${DOCKER_BUILD_FLAGS[@]}" -f docker/Dockerfile -t "$IMG" .
+        fi
         ;;
     jetson-native)
         echo "[nav2/build] native target — verifying host ROS2 + nav2"
