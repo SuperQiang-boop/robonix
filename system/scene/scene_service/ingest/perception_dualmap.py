@@ -320,6 +320,8 @@ class DualMapDetector(ConceptGraphsDetector):
                 self._engines = load_perception(classes, profile=self._profile, backend="dualmap",
                                                device=device, use_fastsam=self._use_fastsam)
                 self._dm = Detector(cfg, inference=self._engines)
+                if not use_engines and device.startswith("cuda") and os.getenv("SCENE_DUALMAP_WARMUP") == "1":
+                    self._warmup(classes[0])
             else:
                 self._dm = Detector(cfg)
             self._lm = LocalMapManager(cfg)
@@ -343,6 +345,27 @@ class DualMapDetector(ConceptGraphsDetector):
         log.info("[scene-dualmap] root=%s vocabulary=%d names (%s) device=%s npu=%s", root, len(self._dm_names),
                  self._classes_file or "DualMap default list", device, npu_dir or "off")
         return True
+
+    def _warmup(self, label: str) -> None:
+        import numpy as np
+
+        # Exercise the live sessions without sending synthetic detections to the map.
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        box = np.array([[160, 120, 480, 360]], dtype=np.float32)
+        stages = [
+            (self._engines.detect, image, 0.2),
+            (self._engines.segment, image, box),
+            (self._engines.clip_feats, image, box),
+            (self._engines.embed_text, [label]),
+        ]
+        if self._use_fastsam:
+            stages.insert(1, (self._engines.segment_instances, image, 0.2))
+        for run, *args in stages:
+            # Leave a scheduling interval between cold starts for sensor processing.
+            time.sleep(1.0)
+            start = time.monotonic()
+            run(*args)
+            log.info("[scene-dualmap] warmup %s took %.2fs", run.__name__, time.monotonic() - start)
 
     # ── per-tick mapping ──────────────────────────────────────────────
     def _tick_locked(self) -> None:

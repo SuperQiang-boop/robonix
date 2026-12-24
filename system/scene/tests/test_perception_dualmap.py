@@ -44,6 +44,30 @@ def _detector(**cfg) -> DualMapDetector:
     )
 
 
+def test_warmup_runs_stages_without_a_camera_or_map(monkeypatch):
+    from scene_service.ingest import perception_dualmap
+
+    detector = _detector()
+    calls = []
+    monkeypatch.setattr(perception_dualmap.time, "sleep", lambda seconds: calls.append(seconds))
+
+    def detect(image, conf):
+        assert image.shape == (480, 640, 3)
+        calls.append("detect")
+
+    def segment(image, boxes):
+        assert boxes.shape == (1, 4)
+        calls.append("segment")
+
+    detector._engines = types.SimpleNamespace(
+        detect=detect, segment=segment, clip_feats=lambda image, boxes: calls.append("clip"),
+        embed_text=lambda labels: calls.extend(labels),
+    )
+    detector._use_fastsam = False
+    detector._warmup("chair")
+    assert calls == [1, "detect", 1, "segment", 1, "clip", 1, "chair"]
+
+
 def test_to_map_object_shapes_local_objects():
     d = _detector()
     d._dm_names = ["chair", "table", "unknown"]

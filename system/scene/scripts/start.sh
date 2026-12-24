@@ -19,6 +19,13 @@ set -euo pipefail
 #   else auto: ROBONIX_SCENE_PLATFORM=jetson_orin → native, otherwise docker
 # native → scripts/start_native.sh (host venv + host JetPack torch, no docker).
 PKG="${RBNX_PACKAGE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+if [[ "${ROBONIX_SCENE_WAIT_FOR_MAPPING:-}" == 1 ]]; then
+    (
+        set +u
+        source "/opt/ros/${ROBONIX_SCENE_ROS_DISTRO:-humble}/setup.bash"
+        exec /usr/bin/python3 -B "$PKG/scripts/wait_for_mapping.py"
+    )
+fi
 is_native_platform() { case "$1" in jetson_orin|jetson*|orin*) return 0 ;; *) return 1 ;; esac }
 case "${ROBONIX_SCENE_FORCE:-}" in
     native) MODE=native ;;
@@ -338,6 +345,23 @@ if [[ -n "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ]]; then
     )
 fi
 
+declare -a RESOURCE_ARGS=()
+if [[ "${ROBONIX_SCENE_CPUSET:-}" == auto ]]; then
+    ROBONIX_SCENE_CPUSET=$(/usr/bin/python3 "$ROBONIX_SOURCE_PATH/scripts/scene_cpuset.py" scene)
+fi
+if [[ -n "${ROBONIX_SCENE_CPUSET:-}" ]]; then
+    RESOURCE_ARGS+=(--cpuset-cpus "$ROBONIX_SCENE_CPUSET")
+fi
+if [[ -n "${ROBONIX_SCENE_CPUS:-}" ]]; then
+    # CPU quota alone leaves math libraries sizing worker pools for the full host.
+    RESOURCE_ARGS+=(--cpus "$ROBONIX_SCENE_CPUS" --cpu-shares 256
+        -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1)
+fi
+if [[ -n "${ROBONIX_SCENE_MEMORY:-}" ]]; then
+    # Keep Scene from pushing inference allocations into host swap.
+    RESOURCE_ARGS+=(--memory "$ROBONIX_SCENE_MEMORY" --memory-swap "$ROBONIX_SCENE_MEMORY")
+fi
+
 declare -a SOURCE_MOUNTS=()
 if [[ "$PACKAGED" == "0" ]]; then
     SOURCE_MOUNTS=(-v "$PKG:/scene"
@@ -357,6 +381,7 @@ docker run --rm --cidfile "$RUN_DIR/cid" \
     --entrypoint /scene/docker/entrypoint.sh \
     --network host \
     --ipc=host \
+    ${RESOURCE_ARGS[@]+"${RESOURCE_ARGS[@]}"} \
     ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
     -e ROBONIX_ATLAS="${ROBONIX_ATLAS:-127.0.0.1:50051}" \
     -e ROBONIX_PROVIDER_BIND_HOST="${ROBONIX_PROVIDER_BIND_HOST:-0.0.0.0}" \
@@ -389,6 +414,7 @@ docker run --rm --cidfile "$RUN_DIR/cid" \
     -e SCENE_CG_VOXEL_SIZE="${SCENE_CG_VOXEL_SIZE:-}" \
     -e SCENE_CLIP_MODEL="${SCENE_CLIP_MODEL:-}" \
     -e SCENE_DETECT_PERIOD_S="${SCENE_DETECT_PERIOD_S:-}" \
+    -e SCENE_DUALMAP_WARMUP="${SCENE_DUALMAP_WARMUP:-0}" \
     -e SCENE_DETECT_CONFIDENCE="${SCENE_DETECT_CONFIDENCE:-}" \
     -e SCENE_CG_MAX_MERGE_DIST_M="${SCENE_CG_MAX_MERGE_DIST_M:-}" \
     -e SCENE_CG_CROSS_CLASS_CENTROID_MAX_M="${SCENE_CG_CROSS_CLASS_CENTROID_MAX_M:-}" \

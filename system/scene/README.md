@@ -4,6 +4,12 @@ Robonix system service that maintains the **current best estimate** of what's in
 
 Scene maintains current environment state from observations. Memory services handle long-term recall; hardware services control the robot. Scene does not send robot commands.
 
+For deployments that launch Scene after Mapping, `ROBONIX_SCENE_WAIT_FOR_MAPPING=1` runs a host ROS 2 check before loading models. It requires a retained `/map` occupancy grid with known cells and five seconds of fresh `map → odom → base_footprint` transforms. After 30 seconds the check exits with the last unmet condition. Leave this variable unset when Scene starts before Mapping.
+
+For Docker deployments, `ROBONIX_SCENE_CPUSET` selects the logical CPUs available to Scene. On Linux, `auto` uses the last two available physical cores when at least four are available. `ROBONIX_SCENE_CPUS` sets the CPU quota, lowers CPU shares to 256 and limits OpenMP, MKL and OpenBLAS to one thread each. `ROBONIX_SCENE_MEMORY` sets the container memory limit and disables container swap. These limits are optional. `SCENE_DETECT_PERIOD_S` sets the detection period in seconds unless `perception.period_s` is configured.
+
+Set `SCENE_DUALMAP_WARMUP=1` to warm up DualMap's Torch models on CUDA before the first camera frame. Scene runs detection, segmentation and CLIP inference with synthetic inputs, pausing one second before each stage. This increases startup time. Synthetic results never enter the map.
+
 The native annotation profile uses `OUTDOOR_SERVICE_PYTHON` for build and runtime when supplied by an outdoor deployment; otherwise it creates its own annotation venv.
 
 For outdoor deployments, Scene loads the most recently saved sampled map at startup, using each map’s `updated` timestamp. Saved maps without recordings are fallbacks. It retries while providers start and stops selecting automatically after a successful load or a manual map selection; an active indoor selection is preserved.

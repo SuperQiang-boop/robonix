@@ -131,7 +131,42 @@ exit 0
             return result, shlex.split(service)
 
     def test_launcher_generates_with_runtime_image_without_network(self):
-        self._run_launcher()
+        _, args = self._run_launcher({"ROBONIX_SCENE_CPUS": "", "ROBONIX_SCENE_MEMORY": "",
+                                      "ROBONIX_SCENE_CPUSET": ""})
+        for flag in ("--cpus", "--cpuset-cpus", "--cpu-shares", "--memory", "--memory-swap"):
+            self.assertNotIn(flag, args)
+
+    def test_scene_runtime_limits(self):
+        _, args = self._run_launcher({
+            "ROBONIX_SCENE_CPUS": "2", "ROBONIX_SCENE_MEMORY": "6g",
+            "ROBONIX_SCENE_CPUSET": "2,3,6,7", "SCENE_DUALMAP_WARMUP": "1",
+            "SCENE_DETECT_PERIOD_S": "3",
+        })
+        for flag, value in (("--cpus", "2"), ("--cpu-shares", "256"),
+                            ("--cpuset-cpus", "2,3,6,7"),
+                            ("--memory", "6g"), ("--memory-swap", "6g")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+        for setting in ("OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1",
+                        "SCENE_DETECT_PERIOD_S=3", "SCENE_DUALMAP_WARMUP=1"):
+            self.assertIn(setting, args)
+
+    def test_auto_cpuset_uses_available_physical_cores(self):
+        _, args = self._run_launcher({
+            "ROBONIX_SCENE_CPUSET": "auto",
+            "ROBONIX_SOURCE_PATH": str(SCENE_ROOT.parents[1]),
+        })
+        groups = {}
+        for cpu in sorted(os.sched_getaffinity(0)):
+            path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            if not path.exists():
+                self.assertNotIn("--cpuset-cpus", args)
+                return
+            groups.setdefault(path.read_text(), set()).add(cpu)
+        if len(groups) < 4:
+            self.assertNotIn("--cpuset-cpus", args)
+        else:
+            cpus = args[args.index("--cpuset-cpus") + 1]
+            self.assertEqual(set(map(int, cpus.split(","))), set.union(*list(groups.values())[-2:]))
 
     def test_catalog_keys_are_forwarded_by_name_in_both_launch_modes(self):
         catalog = {"models": [{
