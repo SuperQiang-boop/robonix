@@ -39,6 +39,11 @@ class RtabmapConfigurationTest(unittest.TestCase):
             package.mkdir()
             deploy.mkdir()
             fake_bin.mkdir()
+            # The launcher validates both proto mounts before starting Docker.
+            (root / "atlas.proto").touch()
+            staging = package / "rbnx-build" / "proto-staging"
+            staging.mkdir(parents=True)
+            (staging / "map.proto").touch()
             docker_args = root / "docker.args"
             docker = fake_bin / "docker"
             docker.write_text(
@@ -50,16 +55,18 @@ class RtabmapConfigurationTest(unittest.TestCase):
             )
             docker.chmod(0o755)
             rbnx = fake_bin / "rbnx"
-            rbnx.write_text('#!/usr/bin/env bash\necho /tmp/robonix-api\n')
+            rbnx.write_text('#!/usr/bin/env bash\necho "$RUNTIME_PROTO"\n')
             rbnx.chmod(0o755)
             env = os.environ.copy()
             env.update(
                 {
                     "PATH": f"{fake_bin}:/usr/bin:/bin",
                     "DOCKER_ARGS_FILE": str(docker_args),
+                    "RUNTIME_PROTO": str(root),
                     "RBNX_PACKAGE_ROOT": str(package),
                     "RBNX_INVOCATION_CWD": str(deploy),
                     "ROBONIX_MAPPING_FORCE": "docker",
+                    "ROBONIX_MAPPING_CPUS": "",
                     "DISPLAY": "",
                 }
             )
@@ -73,6 +80,14 @@ class RtabmapConfigurationTest(unittest.TestCase):
             args = docker_args.read_text(encoding="utf-8").splitlines()
             self.assertIn(f"RBNX_INVOCATION_CWD={deploy}", args)
             self.assertIn(f"{deploy}:{deploy}:ro", args)
+            self.assertNotIn("--cpus", args)
+            env["ROBONIX_MAPPING_CPUS"] = "2"
+            subprocess.run(["bash", str(ROOT / "scripts" / "start.sh")], check=True,
+                           env=env, capture_output=True)
+            args = docker_args.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(args[args.index("--cpus") + 1], "2")
+            self.assertIn("OMP_THREAD_LIMIT=2", args)
+            self.assertIn("OPENBLAS_NUM_THREADS=1", args)
 
     def test_legacy_profile_remains_compatible(self):
         profiles = load_profiles()
@@ -269,11 +284,30 @@ class RtabmapConfigurationTest(unittest.TestCase):
 
     def test_icp_motion_limits_are_forwarded_to_internal_odometry(self):
         source = (ROOT / "launch" / "rtabmap_2d.launch.py").read_text()
+        self.assertIn("icp_odom_params.update({", source)
+        self.assertIn("for key, value in deploy_overrides.items()", source)
+
+    def test_icp_odometry_defaults_are_applied_before_deploy_overrides(self):
+        source = (ROOT / "launch" / "rtabmap_2d.launch.py").read_text()
+        default = source.index('"Icp/MaxCorrespondenceDistance": "0.3"')
+        merge = source.index("icp_odom_params.update({", default)
+        node = source.index("executable=\"icp_odometry\"", merge)
+        self.assertLess(default, merge)
+        self.assertLess(merge, node)
+
+    def test_all_deploy_overrides_are_merged_into_icp_parameters(self):
+        source = (ROOT / "launch" / "rtabmap_2d.launch.py").read_text()
+        self.assertNotIn("icp_odom_args", source)
+
+    def test_publish_null_when_lost_keeps_native_boolean_type(self):
+        source = (ROOT / "launch" / "rtabmap_2d.launch.py").read_text()
+        self.assertIn('"publish_null_when_lost": True', source)
         self.assertIn(
-            'for key in ("Icp/MaxTranslation", "Icp/MaxRotation"):',
-            source,
+            'isinstance(overrides["publish_null_when_lost"], bool)', source
         )
-        self.assertIn('icp_odom_params[key] = rtabmap_params[key]', source)
+        self.assertIn(
+            'icp_odom_params["publish_null_when_lost"] = overrides[', source
+        )
 
     def test_navigation_odom_bridge_is_opt_in_and_keeps_legacy_defaults(self):
         launch = (ROOT / "launch" / "rtabmap_2d.launch.py").read_text()

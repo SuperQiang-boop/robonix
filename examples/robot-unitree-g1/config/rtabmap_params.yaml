@@ -47,6 +47,7 @@ RGBD/AngularUpdate: 0.06
 RGBD/LinearUpdate: 0.06
 Mem/NotLinkedNodesKept: false
 Rtabmap/DetectionRate: 2.0
-Icp/MaxCorrespondenceDistance: 0.20
-Icp/MaxTranslation: 0.40
+# Allow a coarser manual pose estimate while keeping the heading limit in corridors.
+Icp/MaxCorrespondenceDistance: 0.35
+Icp/MaxTranslation: 0.70
 Icp/MaxRotation: 0.60

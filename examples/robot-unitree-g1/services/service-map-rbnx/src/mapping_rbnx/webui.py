@@ -272,12 +272,7 @@ def _frame_to_map(frame: str):
 def _overlay_in_map(kind: str) -> dict:
     """Range points for `kind` ("scan"|"cloud") expressed in the map frame.
 
-    Returns {"pts", "frame", "stale", "why"}. When there is nothing to draw the
-    reason is named, because the two reasons call for opposite responses: no
-    messages means the sensor or its topic is wrong, while messages that cannot
-    be transformed means localization is not publishing the map frame -- the
-    robot's problem, not the overlay's. Reading that off the page is the point
-    of the overlay on a robot with no RViz.
+    A failed lookup can mean any link in the TF chain is missing or stale.
     """
     topic = _sensor_topics.get(kind) or ""
     data = _latest.get(kind)
@@ -290,8 +285,8 @@ def _overlay_in_map(kind: str) -> dict:
     tf = _frame_to_map(data.get("frame", ""))
     if tf is None:
         return {"pts": [], "frame": data.get("frame", ""), "stale": True,
-                "why": "no %s -> %s transform: localization is not publishing "
-                       "the map frame" % (data.get("frame", "?"), MAP_FRAME)}
+                "why": "no %s -> %s transform: check the TF chain from the map frame "
+                       "through odometry to the sensor" % (data.get("frame", "?"), MAP_FRAME)}
     tx, ty, yaw = tf
     c, s_ = math.cos(yaw), math.sin(yaw)
     pts = [[round(tx + x * c - y * s_, 3), round(ty + x * s_ + y * c, 3)]

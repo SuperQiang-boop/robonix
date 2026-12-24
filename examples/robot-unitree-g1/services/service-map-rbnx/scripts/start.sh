@@ -53,6 +53,20 @@ XHOST_AUTHORIZED=false
 XHOST_DISPLAY=""
 RUNTIME_PROTO_TMP=""
 
+RESOURCE_ARGS=()
+if [[ -n "${ROBONIX_MAPPING_CPUS:-}" ]]; then
+    if [[ ! "$ROBONIX_MAPPING_CPUS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[mapping/start] ROBONIX_MAPPING_CPUS must be a positive integer" >&2
+        exit 2
+    fi
+    RESOURCE_ARGS=(
+        --cpus "$ROBONIX_MAPPING_CPUS"
+        -e "OMP_NUM_THREADS=$ROBONIX_MAPPING_CPUS"
+        -e "OMP_THREAD_LIMIT=$ROBONIX_MAPPING_CPUS"
+        -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1
+    )
+fi
+
 # Match the host's Fast DDS interface selection inside Docker. Reject a bad
 # path before touching containers; otherwise retain the image's default.
 declare -a FASTRTPS_ARGS=()
@@ -212,6 +226,7 @@ docker run --rm \
     --name "$CT" \
     --network host \
     --ipc=host \
+    "${RESOURCE_ARGS[@]}" \
     -e ROBONIX_ATLAS="${ROBONIX_ATLAS:-127.0.0.1:50051}" \
     -e ROBONIX_PROVIDER_BIND_HOST="${ROBONIX_PROVIDER_BIND_HOST:-0.0.0.0}" \
     -e ROBONIX_ADVERTISE_HOST="${ROBONIX_ADVERTISE_HOST:-}" \

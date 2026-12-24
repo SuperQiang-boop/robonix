@@ -25,14 +25,17 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# ── huawei apt + pypi (aliyun started returning 403 here) ───────────────────────────────────────────────────
-# Swap apt sources (Ubuntu/ports + ROS 2) to TUNA. Use `find` + sed
-# --follow-symlinks because /etc/apt/sources.list.d/ros2.sources is
-# a symlink into /usr/share/ros-apt-source/ in the upstream ros image.
+# ── apt + pypi mirrors (aliyun started returning 403 here) ──────────────────────────────────────────────────
+# Swap apt sources. Ubuntu/ports + pypi stay on Huawei (they work); the
+# ROS 2 index goes to TUNA because Huawei's /ros2/ubuntu Packages.gz has
+# been stale for days (1,873,068 B served vs 1,878,581 B in its Release
+# file → apt aborts). Use `find` + sed --follow-symlinks because
+# /etc/apt/sources.list.d/ros2.sources is a symlink into
+# /usr/share/ros-apt-source/ in the upstream ros image.
 RUN set -eux; \
     find /etc/apt/sources.list.d/ -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) -print0 \
       | xargs -0 -r sed -i --follow-symlinks \
-          -e 's|http://packages\.ros\.org/ros2/ubuntu|https://repo.huaweicloud.com/ros2/ubuntu|g' \
+          -e 's|http://packages\.ros\.org/ros2/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu|g' \
           -e 's|^Types: deb deb-src$|Types: deb|'; \
     if [ -f /etc/apt/sources.list ]; then \
         sed -i --follow-symlinks \

@@ -28,7 +28,6 @@ TARGET="${RBNX_BUILD_TARGET:-x86-docker}"
 ROS_BASE_IMAGE="${ROBONIX_MAPPING_ROS_BASE_IMAGE:-robonix-ros:humble-ros-base}"
 UPSTREAM_ROS_BASE_IMAGE="ros:humble-ros-base"
 JETSON_ROS_BASE_IMAGE="${ROBONIX_MAPPING_JETSON_ROS_BASE_IMAGE:-dustynv/ros:humble-ros-base-l4t-r36.4.0}"
-PYBIN="${MAPPING_NATIVE_PYTHON:-python3}"
 
 if [[ "$CLEAN" == "1" ]]; then
     echo "[build] clean: removing $BUILD"
@@ -51,11 +50,13 @@ if command -v rbnx >/dev/null 2>&1; then
     FLAGS=(--mcp --ros2)
     [[ "$CLEAN" == "1" ]] && FLAGS+=(--clean)
     echo "[build] rbnx codegen ${FLAGS[*]}"
-    RBNX_CODEGEN_PYTHON="$PYBIN" \
-        rbnx codegen -p "$PKG" "${FLAGS[@]}"
+    if [[ "$TARGET" == "jetson-native" ]]; then
+        PYBIN="${MAPPING_NATIVE_PYTHON:-python3}"
+        RBNX_CODEGEN_PYTHON="$PYBIN" \
+            rbnx codegen -p "$PKG" "${FLAGS[@]}"
 
-    CODEGEN_PYTHONPATH="$PKG/$BUILD/codegen/proto_gen:$PKG/$BUILD/codegen/robonix_mcp_types"
-    PYTHONPATH="$CODEGEN_PYTHONPATH:${PYTHONPATH:-}" "$PYBIN" - <<'PY'
+        CODEGEN_PYTHONPATH="$PKG/$BUILD/codegen/proto_gen:$PKG/$BUILD/codegen/robonix_mcp_types"
+        PYTHONPATH="$CODEGEN_PYTHONPATH:${PYTHONPATH:-}" "$PYBIN" - <<'PY'
 import atlas_pb2_grpc
 import map_mcp
 import robonix_contracts_pb2_grpc
@@ -63,12 +64,14 @@ import robonix_contracts_pb2_grpc
 print("[build] generated Mapping gRPC and MCP imports OK")
 PY
 
-    if [[ "$TARGET" == "jetson-native" ]]; then
         set +u
         source "/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
         set -u
         ROS2_IDL="$PKG/rbnx-build/codegen/ros2_idl"
         bash "$PKG/scripts/build_ros2_overlay.sh" "$ROS2_IDL"
+    else
+        # Docker generates runtime stubs in the container, independently of host Python.
+        rbnx codegen -p "$PKG" "${FLAGS[@]}"
     fi
 else
     echo "[build] WARNING: rbnx not in PATH — skipping proto codegen"

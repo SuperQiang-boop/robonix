@@ -96,9 +96,8 @@ class MapFrameTest(unittest.TestCase):
             out = webui._overlay_in_map("scan")
         self.assertEqual(out["pts"], [])
         self.assertEqual(out["frame"], "lidar")
-        self.assertIn("transform", out["why"])
-        # The reason has to point at localization, not at the sensor.
-        self.assertIn("map frame", out["why"])
+        self.assertIn(f"lidar -> {webui.MAP_FRAME} transform", out["why"])
+        self.assertIn("TF chain", out["why"])
 
     def test_stale_data_is_flagged(self):
         webui._latest["scan"] = {"frame": "lidar", "pts": [(1.0, 0.0)], "t": 0.0}

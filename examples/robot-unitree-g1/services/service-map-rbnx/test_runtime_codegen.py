@@ -2,6 +2,8 @@
 """Regression coverage for Docker-local protobuf generation."""
 
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 
@@ -9,6 +11,29 @@ ROOT = Path(__file__).resolve().parent
 
 
 class RuntimeCodegenTests(unittest.TestCase):
+    def test_only_native_build_selects_the_runtime_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "scripts").symlink_to(ROOT / "scripts")
+            rbnx = Path(tmp) / "rbnx"
+            rbnx.write_text('#!/bin/sh\necho "python=$RBNX_CODEGEN_PYTHON"\nexit 42\n')
+            rbnx.chmod(0o755)
+            for target in ("x86-docker", "jetson-docker", "jetson-native"):
+                with self.subTest(target=target):
+                    result = subprocess.run(
+                        ["bash", "scripts/build.sh"],
+                        cwd=tmp,
+                        env={
+                            "PATH": f"{tmp}:/usr/bin:/bin",
+                            "RBNX_BUILD_TARGET": target,
+                            "MAPPING_NATIVE_PYTHON": "native-python",
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 42, result.stderr)
+                    expected = "native-python" if target == "jetson-native" else ""
+                    self.assertIn(f"python={expected}", result.stdout.splitlines())
+
     def test_all_runtime_images_include_the_generator(self) -> None:
         for name in ("Dockerfile", "Dockerfile.fastlio2_full", "Dockerfile.jetson"):
             dockerfile = (ROOT / "docker" / name).read_text(encoding="utf-8")
