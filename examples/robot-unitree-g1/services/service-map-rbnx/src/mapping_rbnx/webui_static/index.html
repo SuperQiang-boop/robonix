@@ -197,4 +197,23 @@
   </div>
 </div>
 
+<dialog id="editor" class="bg-dark text-light rounded border-secondary">
+  <h5 id="editTitle"></h5>
+  <p class="small">Click at least three corners. Choose Add area to draw another. Save copy clears black cells in all selected areas. Verify the area is clear before loading.</p>
+  <div id="editView"><canvas id="editGrid"></canvas></div>
+  <div class="d-flex flex-wrap gap-2 my-2">
+    <button class="btn btn-sm btn-outline-light" id="zoomOut">−</button>
+    <button class="btn btn-sm btn-outline-light" id="zoomIn">+</button>
+    <button class="btn btn-sm btn-primary" id="addArea">Add area</button>
+    <button class="btn btn-sm btn-outline-light" id="undoArea">Undo area</button>
+    <button class="btn btn-sm btn-outline-light" id="undoPoint">Undo point</button>
+    <button class="btn btn-sm btn-outline-light" id="resetPoints">Clear current</button>
+  </div>
+  <div class="d-flex gap-2">
+    <input class="form-control form-control-sm" id="editTarget" aria-label="New map ID" />
+    <button class="btn btn-sm btn-primary text-nowrap" id="saveEdit">Save copy</button>
+    <button class="btn btn-sm btn-secondary" id="cancelEdit">Cancel</button>
+  </div>
+  <div id="editMessage" class="small mt-2" role="status"></div>
+</dialog>
 <script src="/static/app.js"></script>

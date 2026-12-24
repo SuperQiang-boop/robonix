@@ -219,7 +219,7 @@ def list_maps_impl() -> dict:
             return {"ok": True, "detail": "", "maps_json": "[]"}
         for name in sorted(os.listdir(MAPS_DIR)):
             d = os.path.join(MAPS_DIR, name)
-            if not os.path.isdir(d):
+            if name.startswith(".edit-") or not os.path.isdir(d):
                 continue
             db = os.path.join(d, "rtabmap.db")
             meta = {}

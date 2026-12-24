@@ -359,6 +359,7 @@ async function loadLib() {
     d.className = "mapitem";
     d.innerHTML = `<img src="/api/maps/${x.map_id}/preview.png?${Date.now()}">
    <div class="mi"><b class="text-truncate d-block" title="${x.map_id}">${x.map_id}</b><div class="text-secondary small">${(x.db_size / 1e6).toFixed(1)} MB${x.has_db ? "" : " · no db"}</div></div>
+   <button class="btn btn-sm btn-outline-info" onclick="editMap('${x.map_id}')">Edit</button>
    <button class="btn btn-sm btn-outline-light" onclick="doLoad('${x.map_id}')">Load</button>
    <button class="btn btn-sm btn-outline-danger" onclick="doDelete('${x.map_id}')">Del</button>`;
     el.appendChild(d);
@@ -666,4 +667,117 @@ function explainModeRisk() {
       "never touched. To build a genuinely new map, restart the service with map_mode: mapping.",
     { info: true, yes: "Got it" },
   );
+}
+
+async function editMap(id) {
+  const get = (name) => document.getElementById(name);
+  const dialog = get("editor");
+  const canvas = get("editGrid");
+  const view = get("editView");
+  const save = get("saveEdit");
+  const message = get("editMessage");
+  const target = get("editTarget");
+  const areas = [];
+  const points = [];
+  const image = new Image();
+  async function request(fields) {
+    const response = await fetch("/api/edit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ map_id: id, ...fields }),
+    });
+    const result = await response.json();
+    if (!result.ok) throw new Error(result.detail);
+    return result;
+  }
+  const data = await runExclusive("Opening saved grid…", "", async () => {
+    const result = await request({});
+    image.src = "data:image/png;base64," + result.png;
+    await image.decode();
+    return result;
+  });
+  if (!data) return;
+  get("editTitle").textContent = "Clear obstacles · " + id;
+  target.value = id + "-edited";
+  dialog.showModal();
+  const fit = Math.min(view.clientWidth / image.width, view.clientHeight / image.height);
+  let scale = fit;
+  function draw() {
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    function outline(vertices, color) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const [x, y] of vertices) {
+        const px = ((x + 0.5) * canvas.width) / image.width;
+        const py = ((y + 0.5) * canvas.height) / image.height;
+        ctx.lineTo(px, py);
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+      }
+      ctx.closePath();
+      ctx.fillStyle = color + "44";
+      ctx.fill();
+      ctx.stroke();
+    }
+    for (const area of areas) outline(area, "#008659");
+    outline(points, "#0069ff");
+    const ready = points.length >= 3;
+    get("addArea").disabled = !ready;
+    get("undoArea").disabled = !areas.length;
+    get("undoPoint").disabled = get("resetPoints").disabled = !points.length;
+    save.disabled = points.length ? !ready : !areas.length;
+    message.textContent = `${areas.length} added · ${points.length} points in current area. ` +
+      (ready ? "Save includes the current area." : points.length ? "Finish or clear the current area." : "Click to start an area.");
+  }
+  canvas.onclick = (event) => {
+    if (points.length >= 512) return;
+    const rect = canvas.getBoundingClientRect();
+    points.push([
+      Math.floor(((event.clientX - rect.left) * image.width) / rect.width),
+      Math.floor(((event.clientY - rect.top) * image.height) / rect.height),
+    ]);
+    draw();
+  };
+  get("zoomIn").onclick = () => {
+    scale = Math.min(scale * 2, fit * 8);
+    draw();
+  };
+  get("zoomOut").onclick = () => {
+    scale = Math.max(scale / 2, fit);
+    draw();
+  };
+  get("addArea").onclick = () => {
+    areas.push(points.splice(0));
+    draw();
+  };
+  get("undoArea").onclick = () => {
+    areas.pop();
+    draw();
+  };
+  get("undoPoint").onclick = () => { points.pop(); draw(); };
+  get("resetPoints").onclick = () => { points.length = 0; draw(); };
+  get("cancelEdit").onclick = () => dialog.close();
+  save.onclick = async () => {
+    dialog.close();
+    const result = await runExclusive("Saving edited map…", "", async () => {
+      try {
+        const polygons = points.length ? [...areas, points] : areas;
+        return await request({ target: target.value.trim(), revision: data.revision, polygons });
+      } catch (error) {
+        message.textContent = error.message;
+        dialog.showModal();
+        return null;
+      }
+    });
+    if (result) {
+      setStatus(result.detail);
+      loadLib();
+    }
+  };
+  draw();
 }

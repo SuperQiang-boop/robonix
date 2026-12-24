@@ -244,3 +244,21 @@ body {
 .min-w-0 {
   min-width: 0;
 }
+
+#editor {
+  width: min(94vw, 980px);
+}
+#editor::backdrop {
+  background: #000b;
+}
+#editView {
+  height: 55vh;
+  overflow: auto;
+  background: #101318;
+}
+#editGrid {
+  display: block;
+  margin: auto;
+  image-rendering: pixelated;
+  cursor: crosshair;
+}

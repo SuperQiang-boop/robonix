@@ -287,6 +287,7 @@ reads the live `/map` + pose straight off the bridge's rclpy node.
   `rtabmap.db` + `occupancy.png/pgm/yaml` + `meta.yaml`).
 - **Library** — every saved map with a thumbnail; **Load** re-localizes onto
   it, **Del** removes it from disk.
+- **Library → Edit** opens the saved RTAB-Map localization grid. Zoom in and click at least three corners around a false obstacle. Choose **Add area** to keep the outline and start another. **Undo area** removes the last added area. **Save copy** clears occupied cells in all added areas and the current polygon, including boundaries. Unknown cells stay unknown. Choose an unused ID, then **Load** the copy to apply it or the original to revert. Each copy needs space for another database. Raw scans and live obstacle detection stay unchanged. Rebuilding the grid from scans can bring obstacles back. Verify the area is clear before navigating.
 - **Mode** — flip **Mapping ⇄ Localization** at runtime; a badge + button
   highlight shows the mode the service reports, so a mode changed by config,
   MCP, a load or a reset shows up here too. Localization ⇒ mapping raises a

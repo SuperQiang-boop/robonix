@@ -472,7 +472,7 @@ def _list_saved_maps() -> list[dict]:
         return out
     for name in sorted(os.listdir(MAPS_DIR)):
         d = os.path.join(MAPS_DIR, name)
-        if not os.path.isdir(d):
+        if name.startswith(".edit-") or not os.path.isdir(d):
             continue
         db = os.path.join(d, "rtabmap.db")
         meta = {}
@@ -616,6 +616,15 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
+            if p == "/api/edit":
+                from mapping_rbnx.map_edit import edit_map
+
+                if self.headers.get_content_type() != "application/json":
+                    return self._json({"ok": False, "detail": "Expected JSON"}, code=415)
+                try:
+                    return self._json(edit_map(MAPS_DIR, body))
+                except ValueError as exc:
+                    return self._json({"ok": False, "detail": str(exc)})
             if p == "/api/save":
                 mid = body.get("map_id", "")
                 out = map_ops.save_map_impl(mid, body.get("note", ""))

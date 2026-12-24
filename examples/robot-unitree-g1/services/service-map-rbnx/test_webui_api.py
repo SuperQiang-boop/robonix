@@ -43,6 +43,51 @@ class WebUiApiTest(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.loads(r.read() or b"{}")
 
+    def test_edit_saved_grid(self):
+        from contextlib import closing
+        from pathlib import Path
+        import sqlite3
+        import struct
+        import tempfile
+        import zlib
+
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as root, patch.object(webui, "MAPS_DIR", root):
+            source = Path(root) / "lab"
+            source.mkdir()
+            # SQLite stores the bottom row first. The polygon covers the top left.
+            cells = bytes([100] * 4 + [100, 0, 100, 100] + [100, 255, 100, 100])
+            blob = zlib.compress(cells) + struct.pack("<iii", 3, 4, 1)
+            with closing(sqlite3.connect(source / "rtabmap.db")) as db, db:
+                db.execute("CREATE TABLE Admin(opt_map,opt_map_x_min,opt_map_y_min,opt_map_resolution)")
+                db.execute("INSERT INTO Admin VALUES (?, -1, 2, 0.05)", (blob,))
+            preview = self.call("/api/edit", {"map_id": "lab"})
+            body = dict(map_id="lab", target="copy", revision=preview["revision"],
+                        points=[[0, 0], [1, 0], [1, 1], [0, 1]])
+            for change in (dict(target="lab"), dict(target="../bad"), dict(revision="old"),
+                           dict(points=[[0, 0], [4, 0], [1, 1]]), dict(points=[])):
+                self.assertFalse(self.call("/api/edit", body | change)["ok"])
+            self.assertTrue(self.call("/api/edit", body)["ok"])
+            copy = Path(root) / "copy"
+            with closing(sqlite3.connect(copy / "rtabmap.db")) as db:
+                saved = db.execute("SELECT opt_map FROM Admin").fetchone()[0]
+                self.assertEqual(zlib.decompress(saved), cells[:4] + bytes([0, 0, 100, 100, 0, 255, 100, 100]))
+                self.assertEqual(saved[-12:], blob[-12:])
+            for ext in ("png", "pgm"):
+                with Image.open(copy / ("occupancy." + ext)) as image:
+                    self.assertEqual(image.tobytes(), bytes([254, 205, 0, 0, 254, 254] + [0] * 6))
+            self.assertEqual(self.call("/api/edit", {"map_id": "lab"}), preview)
+
+            left = [[0, 0], [1, 0], [0, 1]]
+            right = [[3, 1], [3, 2], [2, 2]]
+            batch = dict(map_id="lab", target="batch", revision=preview["revision"])
+            self.assertFalse(self.call("/api/edit", batch | dict(polygons=[left, right[:2]]))["ok"])
+            result = self.call("/api/edit", batch | dict(polygons=[left, right, left]))
+            self.assertIn("Cleared 5 cells", result["detail"])
+            with Image.open(Path(root) / "batch/occupancy.png") as image:
+                self.assertEqual(image.tobytes(), bytes([254, 205, 0, 0, 254, 254, 0, 254, 0, 0, 254, 254]))
+
     def test_save_passes_no_session_state_of_its_own(self):
         # A page that supplied its own live-database hint here is exactly how
         # the two entry points drifted apart. It must call the impl the same
