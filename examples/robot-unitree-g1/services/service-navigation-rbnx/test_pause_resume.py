@@ -254,6 +254,15 @@ class PauseResumeTest(unittest.TestCase):
         n['_stationary_since'] = time.monotonic() - 1
         self.assertTrue(n['_resume_impl']('run')['accepted'])
 
+    def test_healthy_chassis_cannot_dispatch_without_fresh_odometry(self):
+        n = self.n
+        n.update(_chassis_health_required=True, _chassis_health_level=0,
+                 _chassis_health_sample=time.monotonic(), _odom_sample=time.monotonic() - 1)
+        n['_goal_states']['run']['state'] = 'PENDING'
+        n['_dispatch_goal'](object(), 'run', {})
+        self.assertEqual(n['_goal_states']['run']['state'], 'FAILED')
+        self.assertIn('fresh G1 odometry', n['_goal_states']['run']['detail'])
+
     def test_chassis_fault_rejects_new_and_already_queued_goals(self):
         """Chassis health is checked both before queueing and before sending to Nav2."""
         n = self.n

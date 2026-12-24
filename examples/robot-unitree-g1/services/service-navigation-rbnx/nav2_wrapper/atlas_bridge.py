@@ -210,10 +210,7 @@ _REQUIRED_DEPS: tuple[tuple[str, str, str], ...] = (
     # robonix/service/map/occupancy_grid → nav2 expects /map for the
     # global costmap's StaticLayer.
     ("map",   "robonix/service/map/occupancy_grid",  "/map"),
-    # Consume the deployment's canonical odometry provider directly. Mapping
-    # also consumes this stream, but must not re-declare the same ROS topic as
-    # a second capability owner. Ranger currently pins this to ranger_chassis;
-    # a future Mid360 LIO package can replace it through provider_ids.odom.
+    # Mapping consumes the same stream without re-declaring its ROS topic.
     ("odom",  "robonix/primitive/chassis/odom",       "/odom"),
 )
 
@@ -1187,7 +1184,8 @@ def init(cfg: dict):
 
     global _USE_SIM_TIME, _odom_topic, _chassis_health_required
     _odom_topic = _binding_value(remap_args, "odom")
-    _chassis_health_required = (cfg.get("provider_ids") or {}).get("odom") == "g1_chassis"
+    # The SDK daemon still owns the G1 motion interlock when Point-LIO supplies odometry.
+    _chassis_health_required = (cfg.get("provider_ids") or {}).get("odom") in ("g1_chassis", "g1_lio_odom")
     _USE_SIM_TIME = bool(cfg.get("use_sim_time", False))
 
     try:
@@ -1312,6 +1310,8 @@ def _chassis_health_error() -> str:
         return "fresh chassis diagnostics are required for navigation"
     if _chassis_health_level != 0:
         return "chassis is unavailable: " + _chassis_health_message
+    if _odom_sample is None or time.monotonic() - _odom_sample > 0.5:
+        return "fresh G1 odometry is required for navigation"
     return ""
 
 
