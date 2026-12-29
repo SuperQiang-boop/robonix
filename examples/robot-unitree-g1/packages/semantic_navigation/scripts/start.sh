@@ -16,6 +16,10 @@ fi
   exit 2
 }
 ROS2_IDL_SETUP="$PKG/rbnx-build/codegen/ros2_idl/install/setup.bash"
+# Share the map message ABI with the running Humble adapter.
+if [[ "${G1_CAD_PREVIEW:-}" == 1 ]]; then
+    ROS2_IDL_SETUP="$ROBONIX_DEPLOY_DIR/cad_teb/rbnx-build/codegen/ros2_idl/install/local_setup.bash"
+fi
 [[ -f "$ROS2_IDL_SETUP" ]] || {
   echo "missing MapLifecycle ROS 2 overlay: $ROS2_IDL_SETUP; run the package build first" >&2
   exit 2

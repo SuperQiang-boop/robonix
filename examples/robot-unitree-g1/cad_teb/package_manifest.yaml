@@ -1,0 +1,30 @@
+manifestVersion: 1
+package:
+  name: robonix.service.cad_teb
+  version: 0.1.0
+  description: G1 map and navigation adapters for isolated CAD and TEB planning.
+  license: MulanPSL-2.0
+build: bash scripts/build.sh
+start: bash scripts/start.sh
+stop: bash scripts/stop.sh
+capabilities:
+  - name: robonix/lifecycle/driver
+    transport: grpc
+  - name: robonix/service/map/occupancy_grid
+    transport: ros2
+  - name: robonix/service/map/pointcloud
+    transport: ros2
+  - name: robonix/service/map/pose
+    transport: ros2
+  - name: robonix/service/map/lifecycle
+    transport: ros2
+  - name: robonix/service/map/get_pose
+    transport: grpc
+  - name: robonix/service/map/get_mode
+    transport: grpc
+  - name: robonix/service/navigation/navigate
+    transport: grpc
+  - name: robonix/service/navigation/navigate/status
+    transport: grpc
+  - name: robonix/service/navigation/navigate/cancel
+    transport: grpc

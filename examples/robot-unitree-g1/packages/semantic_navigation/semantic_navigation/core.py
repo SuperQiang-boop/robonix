@@ -18,6 +18,10 @@ class LandmarkError(ValueError):
     pass
 
 
+class UnknownLandmark(LandmarkError):
+    """Only an unmatched name may fall back to Scene."""
+
+
 _SEPARATORS = re.compile(r"[\s　,，。.!！?？、;；:：'\"“”‘’()（）\[\]【】<>《》_-]+")
 _LANDMARK_KINDS = frozenset({"navigation", "marker"})
 DEFAULT_ARRIVAL_RADIUS_M = 0.35
@@ -306,7 +310,7 @@ class LandmarkStore:
                     f"matched non-navigation marker(s) {markers}; "
                     "markers cannot be dispatched as navigation goals"
                 )
-            raise LandmarkError(f"unknown semantic landmark in {utterance!r}")
+            raise UnknownLandmark(f"unknown semantic landmark in {utterance!r}")
         matched = {item.id: item for _, item, _ in matches}
         if len(matched) != 1:
             raise LandmarkError(

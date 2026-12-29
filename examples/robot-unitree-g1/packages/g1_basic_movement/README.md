@@ -1,33 +1,14 @@
-# G1 Basic Movement Skill
 
-Velocity-based locomotion skill for the Unitree G1 humanoid robot.  Provides
-simple MCP tools for LLM/Pilot-driven movement control without Nav2 path
-planning.
+# G1 basic movement
 
-## Quick reference
+Use robonix/skill/g1_basic_movement/move only on an explicit request for direct movement. Never substitute it for landmark navigation or retry a rejected request. Specify vx, vy in m/s, wz in rad/s and duration_s between 0.1 and 1 second. Planar speed must be at most 0.25 m/s, lateral speed at most 0.15 m/s and yaw rate at most 0.30 rad/s. A stale fusion scan or range at or below 0.5 m inhibits motion. No route planning or arrival verification. Use robonix/skill/g1_basic_movement/stop to interrupt.
 
-| MCP tool                                   | Description                        |
-|--------------------------------------------|------------------------------------|
-| `robonix/skill/basic_movement/move`        | Move with vx/vy/wz for duration    |
-| `robonix/skill/basic_movement/stop`        | Emergency stop                     |
+Configure twist_in_topic to match a dedicated G1 chassis Twist input. Requires ROS 2 Humble, robonix-api, geometry_msgs and live /cad_scan_fusion LaserScan messages in livox_frame. The chassis watchdog remains enabled. Keep an independent physical stop available.
 
-## Examples
+Run the hardware-free tests after building the package from this directory.
 
+```bash
+source /opt/ros/humble/setup.bash
+export PYTHONPATH="$PWD:$PWD/../../../../pylib/robonix-api:$PWD/rbnx-build/codegen/proto_gen:$PWD/rbnx-build/codegen/robonix_mcp_types:$PYTHONPATH"
+/usr/bin/python3 -m unittest discover -s tests
 ```
-# Move forward at 0.3 m/s for 2 seconds
-move(vx=0.3, vy=0.0, wz=0.0, duration_s=2.0)
-
-# Turn left at 0.5 rad/s for 3 seconds
-move(vx=0.0, vy=0.0, wz=0.5, duration_s=3.0)
-
-# Strafe right at 0.2 m/s for 1.5 seconds
-move(vx=0.0, vy=-0.2, wz=0.0, duration_s=1.5)
-
-# Stop immediately
-stop()
-```
-
-## Dependencies
-
-- ROS 2 Humble (for `geometry_msgs`, `rclpy`)
-- Robonix API (`robonix_api.Skill`)

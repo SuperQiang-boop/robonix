@@ -39,6 +39,7 @@ from semantic_navigation_mcp import (
 from robonix_api import ATLAS, Err, Ok, Skill
 from robonix_api.atlas_types import LifecycleState, Transport
 
+from .scene_targets import resolve_target
 from .cancel_policy import cancel_until_terminal
 from .core import Landmark, LandmarkError, LandmarkStore
 from .map_lifecycle import (
@@ -74,6 +75,8 @@ _lock = threading.RLock()
 _store: LandmarkStore | None = None
 _expected_map_id = ""
 _navigation_provider_id = "nav2"
+_scene_provider_id = ""
+_semantic_token = ""
 _mapping_provider_id = "mapping"
 _require_verified = True
 _rpc_timeout_s = 10.0
@@ -158,6 +161,8 @@ def _call_navigate(target: Landmark):
         request.goal.pose.position.z = 0.0
         request.goal.pose.orientation.z = math.sin(target.yaw / 2.0)
         request.goal.pose.orientation.w = math.cos(target.yaw / 2.0)
+        if _semantic_token:
+            return stub.Navigate(request, timeout=_rpc_timeout_s, metadata=(("g1-semantic", _semantic_token),))
         return stub.Navigate(request, timeout=_rpc_timeout_s)
     finally:
         channel.close()
@@ -554,7 +559,8 @@ def _stop_lifecycle_binding(reason: str) -> None:
 
 @skill.on_init
 def init(config: dict):
-    global _store, _expected_map_id, _navigation_provider_id, _mapping_provider_id
+    global _semantic_token
+    global _store, _expected_map_id, _navigation_provider_id, _mapping_provider_id, _scene_provider_id
     global _require_verified, _rpc_timeout_s, _lifecycle_wait_s, _cancel_retry_s
     global _status_endpoint, _status_timeout_s, _nav_status_poll_s
     try:
@@ -591,6 +597,9 @@ def init(config: dict):
         _expected_map_id = expected_map_id
         _navigation_provider_id = str(config.get("navigation_provider_id", "nav2")).strip() or "nav2"
         _mapping_provider_id = str(config.get("mapping_provider_id", "mapping")).strip() or "mapping"
+        _semantic_token = config.get("semantic_token", "") if _navigation_provider_id == "cad_teb" else ""
+        _scene_provider_id = (str(config.get("scene_provider_id") or "").strip()
+                              if _navigation_provider_id == "cad_teb" else "")
         _require_verified = require_verified
         _rpc_timeout_s = rpc_timeout_s
         _lifecycle_wait_s = lifecycle_wait_s
@@ -687,7 +696,8 @@ def shutdown():
 
 
 @skill.mcp("robonix/skill/semantic_navigation/navigate_landmark")
-def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_Response:
+async def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_Response:
+    """Resolve a saved landmark or a visible Scene display name, label or object ID."""
     semantic_run_id = str(uuid.uuid4())
     requested_name = str(req.name).strip()
     _notify_semantic_status(
@@ -709,17 +719,17 @@ def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_Respons
         task_id=semantic_run_id,
         target_name=requested_name,
         status="resolving",
-        message="正在校验 map_id、generation、localization mode 和保存的 Pose",
+        message="正在校验地图版本、定位模式和目标",
     )
     try:
         admission = _require_lifecycle_ready()
         active = admission.snapshot.state
-        target = store.resolve(
-            req.name,
-            expected_map_id=active.map_id,
-            expected_generation=active.generation,
-            require_verified=_require_verified,
+        target = await resolve_target(
+            store, requested_name, active.map_id, active.generation,
+            _require_verified, _scene_provider_id, _rpc_timeout_s,
         )
+        log.info("resolved %r to %s map=%s pose=(%.3f, %.3f, %.3f)",
+                 requested_name, target.id, active.map_id, target.x, target.y, target.yaw)
     except (LandmarkError, LifecycleBindingError) as exc:
         _notify_semantic_status(
             task_id=semantic_run_id,
@@ -734,7 +744,7 @@ def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_Respons
         target_name=target.name,
         status="resolved",
         message=(
-            f"已匹配保存的地图 Pose；map={active.map_id} generation={active.generation}"
+            f"已解析导航目标 {target.id}；map={active.map_id} generation={active.generation}"
         ),
         pose={
             "frame_id": target.frame_id,

@@ -1,0 +1,9 @@
+[project]
+name = "g1-cad-teb-preview"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["robonix-api", "numpy", "scipy", "Pillow", "PyYAML"]
+
+[tool.setuptools]
+packages = ["cad_teb", "cad_teb.control"]
+package-dir = {cad_teb = "."}

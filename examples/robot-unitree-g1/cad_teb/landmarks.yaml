@@ -1,0 +1,12 @@
+schema_version: 2
+map_id: 5l_lab
+map_generation: 0
+frame_id: map
+landmarks:
+  - id: grid_preview
+    name: 栅格测试点
+    aliases: [测试点]
+    kind: navigation
+    verified: false
+    arrival_radius: 0.2
+    pose: {x: -6.0, y: 2.3, yaw: 0.0}

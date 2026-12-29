@@ -5,8 +5,8 @@ Exposes two MCP tools:
   - move: drive with linear/angular velocity for a specified duration
   - stop: immediately zero all velocities
 
-Publishes geometry_msgs/TwistStamped on the configured twist topic
-(default /cmd_vel) at 10 Hz to satisfy the chassis 300 ms watchdog.
+Publishes geometry_msgs/Twist on the configured twist topic
+at 10 Hz to satisfy the chassis 300 ms watchdog.
 """
 from __future__ import annotations
 
@@ -30,13 +30,13 @@ logging.basicConfig(
 )
 log = logging.getLogger("g1_basic_movement")
 
-skill = Skill(id="g1_basic_movement", namespace="robonix/skill/basic_movement")
+skill = Skill(id="g1_basic_movement", namespace="robonix/skill/g1_basic_movement")
 
 # ── Limits (match g1_chassis daemon clamps) ──────────────────────
-_MAX_VX = 1.0   # m/s
-_MAX_VY = 0.5   # m/s
-_MAX_WZ = 2.0   # rad/s
-_MAX_DURATION = 10.0  # seconds
+_MAX_VX = 0.25   # m/s
+_MAX_VY = 0.15   # m/s
+_MAX_WZ = 0.30   # rad/s
+_MAX_DURATION = 1.0  # seconds
 _MIN_DURATION = 0.1
 _PUBLISH_HZ = 10.0
 
@@ -49,29 +49,32 @@ _move_lock = threading.Lock()
 _moving = False
 
 
-def _clamp(value: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, value))
+_scan = None
+_topic = None
 
 
-def _make_twist(vx: float, vy: float, wz: float):
-    """Build a TwistStamped message."""
-    import builtin_interfaces.msg
-    import geometry_msgs.msg
+def _receive_scan(msg):
+    global _scan
+    _scan = msg
 
-    msg = geometry_msgs.msg.TwistStamped()
-    msg.header.stamp = _node.get_clock().now().to_msg()
-    msg.twist.linear.x = float(vx)
-    msg.twist.linear.y = float(vy)
-    msg.twist.linear.z = 0.0
-    msg.twist.angular.x = 0.0
-    msg.twist.angular.y = 0.0
-    msg.twist.angular.z = float(wz)
-    return msg
+
+def _clear():
+    scan = _scan
+    if scan is None or scan.header.frame_id != "livox_frame":
+        return False
+    stamp = scan.header.stamp
+    age = time.time() - stamp.sec - stamp.nanosec * 1e-9
+    return (-.05 <= age <= .38 and len(scan.ranges) == 384
+            and all(math.isfinite(r) and r > .5 for r in scan.ranges))
 
 
 def _publish(vx: float, vy: float, wz: float) -> None:
-    if _pub is not None and _node is not None:
-        _pub.publish(_make_twist(vx, vy, wz))
+    from geometry_msgs.msg import Twist
+
+    if _pub is not None:
+        msg = Twist()
+        msg.linear.x, msg.linear.y, msg.angular.z = vx, vy, wz
+        _pub.publish(msg)
 
 
 def _publish_zero() -> None:
@@ -90,18 +93,21 @@ def _ros_spin() -> None:
 
 # ── MCP tools ────────────────────────────────────────────────────
 
-@skill.mcp("robonix/skill/basic_movement/move")
+@skill.mcp("robonix/skill/g1_basic_movement/move")
 def move(req: Move_Request) -> Move_Response:
     """Move the robot with specified velocity for a given duration."""
     global _moving
 
-    vx = _clamp(float(req.vx), -_MAX_VX, _MAX_VX)
-    vy = _clamp(float(req.vy), -_MAX_VY, _MAX_VY)
-    wz = _clamp(float(req.wz), -_MAX_WZ, _MAX_WZ)
-    duration_s = _clamp(float(req.duration_s), _MIN_DURATION, _MAX_DURATION)
+    vx, vy, wz, duration_s = map(float, (req.vx, req.vy, req.wz, req.duration_s))
+    if not (math.hypot(vx, vy) <= _MAX_VX and abs(vy) <= _MAX_VY
+            and abs(wz) <= _MAX_WZ and _MIN_DURATION <= duration_s <= _MAX_DURATION):
+        return Move_Response(accepted=False, detail="outside low-speed or 0.1-1 second limits")
 
     if _node is None:
         return Move_Response(accepted=False, detail="ROS2 node not initialized")
+
+    if not _clear() or _pub is None or _pub.get_subscription_count() != 1:
+        return Move_Response(accepted=False, detail="check scan clearance or chassis connection")
 
     with _move_lock:
         if _moving:
@@ -118,23 +124,26 @@ def move(req: Move_Request) -> Move_Response:
         deadline = time.monotonic() + duration_s
         period = 1.0 / _PUBLISH_HZ
         while time.monotonic() < deadline:
-            if _stop_event.is_set():
-                break
-            _publish(vx, vy, wz)
+            with _move_lock:
+                if (_stop_event.is_set() or not _clear() or _pub is None
+                        or _pub.get_subscription_count() != 1):
+                    return Move_Response(accepted=False, detail="interrupted or input unavailable")
+                _publish(vx, vy, wz)
             time.sleep(period)
     finally:
         _publish_zero()
         with _move_lock:
             _moving = False
 
-    return Move_Response(accepted=True, detail="movement completed")
+    return Move_Response(accepted=True, detail="velocity interval ended; displacement not verified")
 
 
-@skill.mcp("robonix/skill/basic_movement/stop")
+@skill.mcp("robonix/skill/g1_basic_movement/stop")
 def stop(req: Stop_Request) -> Stop_Response:
     """Emergency stop — immediately zero all velocities."""
-    _stop_event.set()
-    _publish_zero()
+    with _move_lock:
+        _stop_event.set()
+        _publish_zero()
     log.info("stop: velocities zeroed")
     return Stop_Response(accepted=True, detail="velocities zeroed")
 
@@ -143,7 +152,10 @@ def stop(req: Stop_Request) -> Stop_Response:
 
 @skill.on_init
 def initialize(config: dict):
-    """Read config; ROS2 is started on activate."""
+    global _topic
+    _topic = config.get("twist_in_topic")
+    if not _topic or _topic in ("/cmd_vel", "/teb_check/cmd_vel"):
+        return Err("dedicated chassis input required")
     return Ok()
 
 
@@ -155,22 +167,21 @@ def activate():
     import rclpy
     from rclpy.node import Node
 
-    twist_topic = "/cmd_vel"
+    from geometry_msgs.msg import Twist
+    from sensor_msgs.msg import LaserScan
+    from rclpy.qos import qos_profile_sensor_data
 
     if not rclpy.ok():
         rclpy.init(args=[])
 
     _node = Node("g1_basic_movement_skill")
-    _pub = _node.create_publisher(
-        __import__("geometry_msgs.msg", fromlist=["TwistStamped"]).TwistStamped,
-        twist_topic,
-        10,
-    )
+    _node.create_subscription(LaserScan, "/cad_scan_fusion", _receive_scan, qos_profile_sensor_data)
+    _pub = _node.create_publisher(Twist, _topic, 1)
 
     _ros_thread = threading.Thread(target=_ros_spin, daemon=True)
     _ros_thread.start()
 
-    log.info("ROS2 node started, publishing TwistStamped on %s", twist_topic)
+    log.info("ROS2 node started, publishing Twist on %s", _topic)
     return Ok()
 
 
@@ -179,8 +190,9 @@ def deactivate():
     """Stop movement and shut down the ROS2 node."""
     global _node, _pub, _ros_thread
 
-    _stop_event.set()
-    _publish_zero()
+    with _move_lock:
+        _stop_event.set()
+        _publish_zero()
 
     if _node is not None:
         _node.destroy_node()

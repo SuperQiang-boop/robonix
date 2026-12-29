@@ -1,40 +1,7 @@
 ---
-description: Velocity-based basic movement skill for Unitree G1 with MCP interface.
+description: Short operator-requested velocity commands for the G1.
 ---
 
-# G1 basic movement skill
+# G1 basic movement
 
-This skill exposes two MCP tools for direct velocity-based locomotion:
-
-- `robonix/skill/basic_movement/move` — drive with linear/angular velocity for a duration
-- `robonix/skill/basic_movement/stop` — immediately zero all velocities
-
-It publishes `geometry_msgs/TwistStamped` on `/cmd_vel` at 10 Hz to satisfy the
-chassis adapter's 300 ms watchdog.  Velocity limits match the g1_chassis daemon
-clamps (vx ≤ 1.0 m/s, vy ≤ 0.5 m/s, wz ≤ 2.0 rad/s).
-
-## Supported commands
-
-### `move`
-
-| Parameter   | Type   | Range           | Description                     |
-|-------------|--------|-----------------|---------------------------------|
-| `vx`        | float  | [-1.0, 1.0]     | Forward/backward velocity (m/s) |
-| `vy`        | float  | [-0.5, 0.5]     | Lateral velocity (m/s)          |
-| `wz`        | float  | [-2.0, 2.0]     | Angular velocity (rad/s)        |
-| `duration_s`| float  | [0.1, 10.0]     | How long to move (seconds)      |
-
-Returns `accepted=true` when the movement completes, or `accepted=false` if
-another movement is already in progress.
-
-### `stop`
-
-No parameters.  Immediately zeros all velocities and sets an internal stop flag
-that interrupts any in-progress `move` call.
-
-## Safety
-
-- All velocities are clamped to the chassis limits before publishing.
-- `stop()` takes effect within one publish cycle (≤100 ms).
-- Only one `move` call can be active at a time; concurrent calls are rejected.
-- The skill publishes zero velocity on deactivation.
+Use robonix/skill/g1_basic_movement/move only on an explicit request for direct movement. Never substitute it for landmark navigation or retry a rejected request. Specify vx, vy in m/s, wz in rad/s and duration_s between 0.1 and 1 second. Planar speed must be at most 0.25 m/s, lateral speed at most 0.15 m/s and yaw rate at most 0.30 rad/s. A stale fusion scan or range at or below 0.5 m inhibits motion. No route planning or arrival verification. Use robonix/skill/g1_basic_movement/stop to interrupt.

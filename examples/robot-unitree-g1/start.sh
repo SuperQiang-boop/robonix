@@ -2,6 +2,7 @@
 # Unitree G1 deployment — boot entry point.
 #
 # Usage:
+#   bash start.sh --cad-teb       # 5l_lab, planning only, no motor providers
 #   bash start.sh                  # boot with full manifest
 #   bash start.sh --no-motion      # boot without motion (first-time safety)
 #   bash start.sh --no-scene      # check mapping without Scene inference
@@ -11,6 +12,9 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ " $* " == *" --cad-teb "* ]]; then
+  exec bash "$DIR/cad_teb/scripts/unified.sh" "$@"
+fi
 MANIFEST="$DIR/robonix_manifest.yaml"
 ICP=false
 NO_MOTION=false
