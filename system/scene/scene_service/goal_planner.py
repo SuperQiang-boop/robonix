@@ -251,6 +251,7 @@ def room_goal(
     footprint: RobotFootprint,
     *,
     yaw_candidates: Sequence[float],
+    center_only: bool = False,
 ) -> tuple[float, float, float] | None:
     """Choose the centroid-nearest known-free pose fitting the real footprint."""
     room = [(float(x), float(y)) for x, y in room_points]
@@ -285,9 +286,11 @@ def room_goal(
         target_y=centroid_y,
     )
     for x, y in cells:
+        if center_only and not point_in_polygon(x, y, room):
+            continue
         for yaw in headings:
             candidate = transformed_footprint(footprint, x, y, yaw)
-            if not polygon_inside_polygon(candidate, room):
+            if not center_only and not polygon_inside_polygon(candidate, room):
                 continue
             if _footprint_clear(
                 blocked,

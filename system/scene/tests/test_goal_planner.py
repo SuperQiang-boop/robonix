@@ -228,3 +228,16 @@ def test_object_goal_skips_poses_navigation_cannot_stand_on():
     )
     assert without is not None and without[1] < 0.0
     assert with_costmap is not None and with_costmap[1] >= 0.0
+
+
+def test_region_center_still_requires_clear_footprint():
+    grid = _grid()
+    room = [(-.1, -.1), (.1, -.1), (.1, .1), (-.1, .1)]
+    footprint = _footprint(.35, .35)
+    assert room_goal(grid, room, footprint, yaw_candidates=[0.]) is None
+    assert room_goal(grid, room, footprint, yaw_candidates=[0.], center_only=True)
+    for value in (-1, 100):
+        data = np.zeros((30, 30), dtype=np.int8)
+        data[15, 17] = value
+        grid.data = data.tobytes()
+        assert room_goal(grid, room, footprint, yaw_candidates=[0.], center_only=True) is None

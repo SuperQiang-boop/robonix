@@ -79,13 +79,14 @@ def prepare(mount):
         env.pop(key, None)
     env.update(G1_CAD_PREVIEW='1', ROBONIX_DEPLOY_DIR=str(ROOT), ROS_DOMAIN_ID='87', G1_ALLOW_MOTION='false',
                G1_ARM_ACTIONS_ENABLED='false', G1_ARM_ACTION_ACK='', SCENE_MAP_ID='5l_lab',
-               SCENE_BASE_FRAME='base_link', ROBONIX_SCENE_WAIT_FOR_MAPPING='0',
+               SCENE_RESTORE_ANNOTATIONS='1', SCENE_REGION_CENTER_ONLY='1', SCENE_BASE_FRAME='base_link', ROBONIX_SCENE_WAIT_FOR_MAPPING='0',
                ROBONIX_CLIENT_SETTINGS=str(ROOT/'config/robonix_client_settings.yaml'),
                ROBONIX_PILOT_SOUL=str(ROOT/'config/pilot_soul.md'))
     # Docker mounts only SCENE_DATA_DIR at /data/robonix. Use the image's
     # in-container defaults for each store inside this map's own directory.
     env['SCENE_DATA_DIR'] = str(ROOT/'rbnx-build/data/scene/5l_lab')
-    for key in ('SCENE_OBJECT_MEMORY_DB', 'SCENE_GRAPH_CACHE_DIR', 'SCENE_ANNOTATIONS_DIR'):
+    env['SCENE_ANNOTATIONS_DIR'] = '/data/robonix/cad_annotations'
+    for key in ('SCENE_OBJECT_MEMORY_DB', 'SCENE_GRAPH_CACHE_DIR'):
         env.pop(key, None)
     for component in manifest['system'].values():
         if 'listen' in component:
@@ -135,7 +136,7 @@ def prepare(mount):
                     if cap['path'].endswith('/navigate_landmark'):
                         cap['description'] = (
                             'Preview a path with navigate_landmark(name). Pass the saved landmark, '
-                            'Scene display name, object ID or unique label directly. No motion.')
+                            'Scene display name, object ID, unique label or region name/ID directly. No motion.')
         if 'exports' in part:
             part['exports'] = [e for e in part['exports'] if e['provider_id'] in active]
         if part.get('urdf_link') == 'base_link':
@@ -148,7 +149,7 @@ def prepare(mount):
 
     filter_parts(soma['robot'])
     soma['description'] = dict(summary='G1 planning preview on 5l_lab',
-        can_do=['Read RGB-D and map pose', 'Preview paths to coordinates, saved landmarks and Scene objects'],
+        can_do=['Read RGB-D and map pose', 'Preview paths to coordinates, saved landmarks, Scene objects and regions'],
         cannot_do=['Move the chassis or arms'], notes=['Test landmark is unverified'])
     (OUT/'soma.yaml').write_text(yaml.safe_dump(soma, sort_keys=False).replace('Nav2','CAD + TEB').replace('RTAB-Map','5l_lab'))
     manifest['system']['soma']['robot_yaml'] = str(OUT/'soma.yaml')

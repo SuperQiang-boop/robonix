@@ -1,5 +1,7 @@
 # Unitree G1 Deployment
 
+[CAD + TEB startup guide for G1 (Chinese)](cad_teb/README.zh-CN.md)
+
 Unitree G1 bipedal humanoid robot deployment for Robonix semantic navigation.
 
 [中文部署指南：线上镜像、Point-LIO NX 免密配置与升级验收](README.zh-CN.md)

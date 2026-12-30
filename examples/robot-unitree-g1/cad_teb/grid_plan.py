@@ -11,7 +11,7 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 
-PLANNING_RADIUS_M = 0.35
+PLANNING_RADIUS_M = 0.33
 
 
 class Grid:

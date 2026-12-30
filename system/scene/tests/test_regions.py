@@ -1,4 +1,7 @@
 import asyncio
+import math
+import time
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 import pytest
@@ -82,3 +85,32 @@ def test_goal_region_rejects_stale_geometry_before_navigation():
     assert response.reachable is False
     assert "is stale" in response.reason
     assert "map epoch changed" in response.reason
+
+@pytest.mark.parametrize("theta,x,age,expected", [
+    (None, 3., 0., math.pi),
+    (None, 1., 0., -2.5),
+    (0., 3., 0., 0.),
+    (None, 3., 3., None),
+])
+def test_center_only_region_heading(monkeypatch, theta, x, age, expected):
+    region = _Store().list()[0]
+    region.theta = theta
+    pose = SimpleNamespace(x=x, y=1.5, yaw=-2.5, frame_id="map")
+    robot = SimpleNamespace(pose=pose, attributes={"is_robot": True}, missing=False,
+                            last_seen=time.time()-age)
+    grid = SimpleNamespace(header=SimpleNamespace(frame_id="map"),
+                           info=SimpleNamespace(width=10, height=10))
+    monkeypatch.setenv("SCENE_REGION_CENTER_ONLY", "1")
+    monkeypatch.setattr(mcp_tools, "_ANNO_STORE", SimpleNamespace(list=lambda: [region]))
+    monkeypatch.setattr(mcp_tools, "_ROBOT_GEOMETRY", SimpleNamespace(current=lambda: object()))
+    monkeypatch.setattr(mcp_tools, "_HUB", SimpleNamespace(
+        has=lambda key: True, latest=lambda key: (grid, 0, 1)))
+    monkeypatch.setattr(mcp_tools, "_registry", lambda: SimpleNamespace(
+        snapshot=AsyncMock(return_value={"robot": robot})))
+    monkeypatch.setattr(mcp_tools, "room_goal",
+                        lambda *args, yaw_candidates, **kw: (1., 1.5, yaw_candidates[0]))
+    result = asyncio.run(mcp_tools.goal_region(
+        mcp_tools.GoalRegion_Request(region_id="scene.region.anno.315")))
+    assert result.reachable == (expected is not None)
+    if expected is not None:
+        assert result.yaw == pytest.approx(expected)

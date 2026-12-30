@@ -25,6 +25,18 @@ def pose(x, y, degrees):
 
 
 class TestSteering(unittest.TestCase):
+    def test_turn_threshold_and_hysteresis(self):
+        for sign in (-1, 1):
+            ctrl = Steering()
+            target = pose(1., 0., 0.)
+            for angle in (26, 14, 8.1):
+                out = ctrl.update(pose(0., 0., -sign*angle), target, OLD, 0., 0., 0.)
+                self.assertEqual(out, (0., 0., sign*.30))
+            aligned = pose(0., 0., -sign*7.9)
+            self.assertEqual(ctrl.update(aligned, target, OLD, 1., 1., 1.), (0., 0., 0.))
+            self.assertGreater(ctrl.update(aligned, target, OLD, 1.3, 1.3, 1.3)[0], 0.)
+            self.assertGreater(ctrl.update(pose(0., 0., -sign*14), target, OLD, 2., 2., 2.)[0], 0.)
+
     def test_replay_first_command(self):
         p = pose(-5.816, 1.880, -70.323)
         g = pose(-6.567438, 2.249406, -133)
@@ -64,7 +76,7 @@ class TestSteering(unittest.TestCase):
     def test_bearing_wrap_heading_wrap_reversal_and_bounded_displacement(self):
         for sign in [-1, 1]:
             c = Steering()
-            for k in range(120):
+            for k in range(130):
                 h = sign * (170 + k * 1.4)
                 bearing = sign * (-11 if k % 2 == 0 else -9)
                 g = pose(math.cos(math.radians(bearing)), math.sin(math.radians(bearing)), 0)

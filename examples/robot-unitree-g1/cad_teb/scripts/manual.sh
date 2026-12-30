@@ -7,7 +7,7 @@ planner=live
 if [[ ${1:-} == --auto ]]; then
     profile=AUTO
     planner=auto
-    echo '实机语义导航将直接驱动底盘，无需 HOLD。请保留独立急停，确认测试路线安全。'
+    echo '实机语义导航将直接驱动底盘，无需 HOLD。自主前进上限 0.50 m/s，横移 0.30 m/s，原地转向 0.60 rad/s。请保留独立急停，确认测试路线安全。'
     shift
 fi
 case "${1:-}" in
@@ -106,19 +106,22 @@ topic='/g1_manual/limited_twist'
 m['primitive'][2]['config'].update(twist_in_topic=topic,max_linear_x_mps=.25,max_linear_y_mps=.15,max_angular_z_rps=.30)
 m['skill'].append(dict(name='g1_basic_movement',path=str(Path('packages/g1_basic_movement').resolve()),config=dict(twist_in_topic=topic)))
 s['robot']['components'][0]['exports'][0]['capabilities'][1]['description']='Dedicated low speed input for explicit operator commands only.'
-s['description']=dict(summary='G1 operator-controlled arm presets and bounded direct movement. Landmark navigation preview only.',can_do=['On explicit user request use g1_arm_actions for a named arm preset','Use g1_basic_movement for explicit short operator commands only. Maximum 0.25 m/s, lateral 0.15 m/s, yaw 0.30 rad/s, 0.1 to 1 second.', 'Preview landmark routes with semantic_navigation'],cannot_do=['Execute autonomous landmark navigation or control individual fingers'],notes=['Never substitute direct motion for navigation, chain movement calls or replay previous requests.'])
+s['description']=dict(summary='G1 operator-controlled arm presets and bounded direct movement. Landmark navigation preview only.',can_do=['On explicit user request use g1_arm_actions for a named arm preset','Use g1_basic_movement for explicit short operator commands only. Maximum 0.25 m/s, lateral 0.15 m/s, yaw 0.30 rad/s, 0.1 to 1 second.', 'Preview landmark, object and region routes with semantic_navigation'],cannot_do=['Execute autonomous landmark navigation or control individual fingers'],notes=['Never substitute direct motion for navigation, chain movement calls or replay previous requests.'])
 for p,tools in [('g1_basic_movement',['move','stop']),('g1_arm_actions',['run'])]:
  s['robot']['exports'].append(dict(provider_id=p,capabilities=[dict(path='robonix/skill/'+p+'/'+t,description=t+' on explicit operator request') for t in tools]))
 if sys.argv[1]=='AUTO':
+    from cad_teb.control.steering import AUTO_LINEAR, AUTO_LATERAL, AUTO_PIVOT
+    m['primitive'][2]['config'].update(max_linear_x_mps=AUTO_LINEAR,
+        max_linear_y_mps=AUTO_LATERAL, max_angular_z_rps=AUTO_PIVOT)
     token=secrets.token_hex(24)
     m['service'][1]['config'].update(stop_pulse=sys.argv[2],semantic_token=token)
     m['skill'][0]['config']['semantic_token']=token
     m['skill'][-1]['config']['twist_in_topic']='/g1_manual/request'
     for entry in s['robot']['exports']:
         if entry['provider_id']=='semantic_navigation':
-            entry['capabilities'][0]['description']='Real G1 navigation. Only on a fresh explicit navigation request, call navigate_landmark once with the requested landmark or Scene name/ID. Never retry automatically.'
+            entry['capabilities'][0]['description']='Real G1 navigation. Only on a fresh explicit navigation request, call navigate_landmark once with the requested landmark, Scene object or region name/ID. Never retry automatically.'
     s['description']['summary']='Real low-speed G1 semantic navigation, manual movement and arm presets.'
-    s['description']['can_do'][-1]='Navigate to a landmark or visible object using semantic_navigation. Cancel or stop on request.'
+    s['description']['can_do'][-1]='Navigate to a landmark, visible object or named region using semantic_navigation. Cancel or stop on request.'
     s['description']['cannot_do']=['Control individual fingers','Replay or retry movements or navigate as a preview']
 sp=Path('cad_teb/rbnx-build/manual-soma.yaml').resolve()
 sp.write_text(yaml.safe_dump(s,sort_keys=False))

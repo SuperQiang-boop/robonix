@@ -78,3 +78,68 @@ class Targets(unittest.IsolatedAsyncioTestCase):
             scene["objects"][0].update(update)
             with self.assertRaises(LandmarkError):
                 select_object("scene.object.0007", scene, "5l_lab", 0)
+
+    async def test_region(self):
+        rid = "scene.region.anno.d3d9be87"
+        obj = dict(id=rid, label="区域一", x=0., y=0.)
+        scene = dict(snapshot(), objects=[obj])
+        region = dict(id=rid, name="区域一", kind="region", stale=False,
+                      points_xy=[-.1, -.1, .1, -.1, .1, .1, -.1, .1])
+        listing = dict(map_id=".live", regions=[region])
+        goal = dict(reachable=True, x=0., y=0., yaw=0.)
+        for query in ("导航到「区域一」", rid):
+            self.call.side_effect = [scene, listing, goal, listing, scene]
+            result = await self.resolve(query)
+            self.assertEqual(result.id, rid)
+            self.assertEqual(len(result.region), 4)
+            self.assertEqual(self.call.await_args_list[-3].args[1:], ("goal_region", {"region_id": rid}))
+        for responses in (
+            [scene, dict(listing, map_id="other")],
+            [scene, dict(listing, regions=[dict(region, stale=True)])],
+            [scene, listing, goal, dict(listing, regions=[dict(region, updated_at_unix=1)])],
+            [scene, listing, goal, listing, dict(scene, generation=1)],
+            [scene, listing, dict(goal, reachable=False), listing],
+            [scene, listing, dict(goal, x=.2), listing],
+            [dict(scene, objects=[obj, dict(obj, id="scene.region.anno.other")])],
+            [dict(scene, objects=[obj, dict(snapshot()["objects"][0], label="区域一")])],
+        ):
+            self.call.side_effect = responses
+            with self.assertRaises(LandmarkError):
+                await self.resolve("区域一")
+
+    def test_only_scene_region_carries_polygon(self):
+        import json
+        from unittest.mock import Mock
+        from semantic_navigation import service
+        polygon = [[0., 0.], [1., 0.], [1., 1.]]
+        for key in ('scene.region.anno.a', 'scene.object.0001', 'static'):
+            target = Mock(id=key, region=polygon, frame_id='map', x=.5, y=.3, yaw=.2)
+            stub = Mock()
+            with patch.object(service, '_semantic_token', 'test'), patch.object(
+                service, '_navigation_stub', return_value=(Mock(), Mock(), stub)
+            ):
+                service._call_navigate(target)
+            data = dict(stub.Navigate.call_args.kwargs['metadata'])
+            if key.startswith('scene.region.'):
+                self.assertEqual(json.loads(data['g1-region']), polygon)
+            else:
+                self.assertNotIn('g1-region', data)
+
+    def test_region_arrival(self):
+        from unittest.mock import Mock
+        from semantic_navigation import service
+
+        run = Mock(nav_run_id="test", region=((0., 0.), (1., 0.), (1., 1.), (0., 1.)))
+        for token, x, expected in (("", 1.1, "SUCCEEDED"), ("live", .5, "SUCCEEDED"),
+                                   ("live", 1.1, "FAILED"), ("live", None, "FAILED")):
+            stub = Mock()
+            stub.GetNavigationStatus.return_value = Mock(known=True, state="SUCCEEDED")
+            if x is None:
+                stub.GetPose.side_effect = TimeoutError()
+            else:
+                stub.GetPose.return_value = Mock(ok=True, frame_id="map", x=x, y=.5)
+            with patch.object(service, "_semantic_token", token), patch.object(
+                service, "_navigation_stub", return_value=(Mock(), Mock(), stub)
+            ):
+                self.assertEqual(service._call_status(run).state, expected)
+                self.assertEqual(stub.GetPose.call_count, int(bool(token)))

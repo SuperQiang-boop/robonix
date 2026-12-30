@@ -39,6 +39,7 @@ class RunSnapshot:
     cancel_detail: str
     remote_state: str
     remote_terminal: bool
+    region: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass
@@ -58,6 +59,7 @@ class _Run:
     cancel_detail: str = ""
     remote_state: str = ""
     remote_terminal: bool = False
+    region: tuple[tuple[float, float], ...] | None = None
 
     def snapshot(self) -> RunSnapshot:
         return RunSnapshot(**vars(self))
@@ -85,6 +87,7 @@ class LifecycleBoundRunRegistry:
         map_generation: int,
         lifecycle_revision: int,
         semantic_run_id: str | None = None,
+        region: tuple[tuple[float, float], ...] | None = None,
     ) -> str:
         run_id = semantic_run_id or str(uuid.uuid4())
         with self._lock:
@@ -100,6 +103,7 @@ class LifecycleBoundRunRegistry:
                 semantic_run_id=run_id,
                 nav_run_id="",
                 landmark_id=landmark_id,
+                region=region,
                 landmark_name=landmark_name,
                 map_id=map_id,
                 map_generation=map_generation,

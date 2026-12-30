@@ -1,5 +1,7 @@
 # G1 部署升级指南
 
+使用 RK3588 和 Jetson NX 的部署请看 [CAD + TEB 启动指南](cad_teb/README.zh-CN.md)。
+
 这份指南适用于已经跑过 G1、准备切换到 Point-LIO 的部署。首次搭建请先按[主 README](README.md#getting-started) 准备 Unitree SDK2，并检查 [Livox 和 RealSense 依赖](缺少组件安装.md)。
 
 **先停止旧部署。首次启动用 `--no-motion`，让机器人保持静止。** 当前清单启用了行走和手臂动作。下文命令都在笔记本上执行，标有 `ssh` 的命令会连接 NX。

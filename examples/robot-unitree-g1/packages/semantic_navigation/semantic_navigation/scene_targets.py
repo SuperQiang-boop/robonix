@@ -1,4 +1,4 @@
-"""Resolve visible Scene objects to approach poses for CAD planning previews."""
+"""Resolve Scene objects and annotated regions on the active CAD map."""
 import asyncio
 from functools import partial
 import math
@@ -18,10 +18,15 @@ def select_object(query, snapshot, map_id, generation):
         raise LandmarkError("Scene map or generation does not match localization")
     text = re.sub(r"^(?:请)?(?:导航到|带我去|走到|前往|去)", "", query.strip()).strip()
     text = re.sub(r"(?:的)?(?:旁边|附近)$", "", text).strip()
+    text = text.strip('「」“”"').strip()
     key = normalize_text(_LABELS.get(text, text))
     matches = []
     for obj in snapshot["objects"]:
         oid, label = obj["id"], obj["label"]
+        if oid.startswith("scene.region."):
+            if text == oid or (text and text.casefold() == label.casefold()):
+                matches.append((obj, oid))
+            continue
         if (not re.fullmatch(r"scene\.object\.\d+", oid) or label.casefold() == "robot"
                 or obj.get("missing") or obj.get("frame_id") != "map"):
             continue
@@ -29,10 +34,12 @@ def select_object(query, snapshot, map_id, generation):
         if key and key in (normalize_text(oid), normalize_text(label), normalize_text(display)):
             matches.append((obj, display))
     if not matches:
-        raise LandmarkError(f"no visible Scene object matching {query!r}")
+        raise LandmarkError(f"no visible Scene object or region matching {query!r}")
     if len(matches) > 1:
-        raise LandmarkError("choose one Scene object: " + ", ".join(d for _, d in matches))
+        raise LandmarkError("choose one Scene target: " + ", ".join(d for _, d in matches))
     obj, display = matches[0]
+    if obj["id"].startswith("scene.region."):
+        return obj, obj["label"]
     if not 0 <= time.time() - obj["last_seen_unix"] <= 30:
         raise LandmarkError(f"stale Scene object {display}")
     return obj, display
@@ -66,14 +73,40 @@ async def _approach(provider, query, map_id, generation):
         return select_object(query, snapshot, map_id, generation)
 
     obj, display = await current()
-    goal = await _scene_call(provider, "goal_near", {
-        "object_id": obj["id"], "has_approach_yaw": False, "approach_yaw": 0.0,
-    })
+    polygon = None
+    if obj["id"].startswith("scene.region."):
+        from scene_service.geometry import point_in_polygon
+
+        async def region():
+            listing = await _scene_call(provider, "list_regions", {})
+            # .live is the annotation partition. list_objects carries its map epoch.
+            if listing.get("map_id") not in (map_id, ".live"):
+                raise LandmarkError("region map does not match localization")
+            matches = [r for r in listing["regions"] if r["id"] == obj["id"]]
+            if (len(matches) != 1 or matches[0].get("stale") is not False
+                    or matches[0]["name"] != display or matches[0]["kind"] != "region"):
+                raise LandmarkError("region stale, missing or renamed")
+            return matches[0]
+
+        before = await region()
+        points = before["points_xy"]
+        if len(points) < 6 or len(points) % 2 or not all(map(math.isfinite, points)):
+            raise LandmarkError("invalid region geometry")
+        polygon = tuple(zip(points[::2], points[1::2]))
+        goal = await _scene_call(provider, "goal_region", {"region_id": obj["id"]})
+        if before != await region():
+            raise LandmarkError("region changed during planning")
+    else:
+        goal = await _scene_call(provider, "goal_near", {
+            "object_id": obj["id"], "has_approach_yaw": False, "approach_yaw": 0.0,
+        })
     if goal.get("reachable") is not True:
         raise LandmarkError(f"{display}: {goal.get('reason', 'no approach pose')}")
     if not all(type(goal[k]) in (int, float) and math.isfinite(goal[k]) for k in ("x", "y", "yaw")):
         raise LandmarkError("invalid Scene approach pose")
-    # goal_near has no map epoch and can still see a recently missing track.
+    if polygon and not point_in_polygon(goal["x"], goal["y"], polygon):
+        raise LandmarkError("Scene goal outside region")
+    # Neither goal RPC includes a map epoch.
     latest, _ = await current()
     if (latest["id"] != obj["id"] or latest["label"] != obj["label"]
             or not math.hypot(latest["x"]-obj["x"], latest["y"]-obj["y"]) <= .10):
@@ -81,7 +114,7 @@ async def _approach(provider, query, map_id, generation):
     return Landmark(id=obj["id"], name=display, aliases=(), kind="navigation",
                     map_id=map_id, map_generation=generation, frame_id="map",
                     x=goal["x"], y=goal["y"], yaw=goal["yaw"], arrival_radius=None,
-                    region=None, verified=False, metadata={"source": "scene"})
+                    region=polygon, verified=False, metadata={"source": "scene"})
 
 
 async def resolve_target(store, query, map_id, generation, require_verified, provider, timeout):

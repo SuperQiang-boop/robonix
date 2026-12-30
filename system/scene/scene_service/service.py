@@ -1594,12 +1594,13 @@ async def _run_active(config: dict) -> None:
             )
             obj_store = None
 
-    # Regions and POIs, partitioned like the objects and checked against
+    # Regions and POIs can outlive transient detections. Check against
     # mapping's generation; a failure disables the annotation API only.
     anno_dir = os.environ.get(
         "SCENE_ANNOTATIONS_DIR", "/data/robonix/scene_annotations"
     )
-    if not restore_on_start:
+    restore_annotations = restore_on_start or _env_flag("SCENE_RESTORE_ANNOTATIONS", "false")
+    if not restore_annotations:
         try:
             for leftover in Path(anno_dir).expanduser().glob(".live*.json"):
                 leftover.unlink(missing_ok=True)
@@ -1611,10 +1612,14 @@ async def _run_active(config: dict) -> None:
             )
     anno_store: Optional[AnnotationStore] = None
     try:
+        if restore_annotations and not restore_on_start and (
+            binding.generation is None or binding.mode != "localization" or not map_id
+        ):
+            raise RuntimeError("restart Scene after localization reports the map and generation")
         anno_store = AnnotationStore(
             anno_dir,
-            map_id=scene_state_map_id,
-            generation=binding.generation if restore_on_start else None,
+            map_id=map_id if restore_annotations else scene_state_map_id,
+            generation=binding.generation if restore_annotations else None,
         )
         anns = anno_store.list()
         log.info(

@@ -1,4 +1,5 @@
 """Expose the CAD map or isolated planning services via the existing Robonix contracts."""
+import json
 import math
 import os
 import threading
@@ -8,7 +9,7 @@ import map_pb2
 import navigation_pb2
 import rclpy
 import robonix_contracts_pb2_grpc as contracts
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import Point32, PolygonStamped, PoseWithCovarianceStamped
 from map.msg import MapLifecycle
 from nav_msgs.msg import OccupancyGrid, Odometry
 from navigation.srv import Navigate, GetNavigationStatus, CancelNavigation
@@ -89,6 +90,7 @@ class Bridge:
             n.create_subscription(Odometry, '/baselink2map', self.position, qos_profile_sensor_data)
             n.create_subscription(Float32, '/localization_3d_confidence', self.quality, qos_profile_sensor_data)
         else:
+            self.region_pub = n.create_publisher(PolygonStamped, '/cad_teb/region', 1)
             self.clients = {k: n.create_client(s, '/'+ns+'/'+k) for k,s in services.items()}
             if self.pulse:
                 from control.drive import Drive
@@ -123,7 +125,7 @@ class Bridge:
             self.clients.clear()
         return Ok()
 
-    def call(self, key, request, reply):
+    def call(self, key, request, reply, region=None):
         drive = self.drive
         if drive and key == 'navigate/cancel':
             with drive.lock:
@@ -152,6 +154,23 @@ class Bridge:
             for field, names in [('position', 'xyz'), ('orientation', 'xyzw')]:
                 for name in names:
                     setattr(getattr(msg.goal.pose, field), name, getattr(getattr(request.goal.pose, field), name))
+            if region is not None:
+                polygon = PolygonStamped(header=msg.goal.header)
+                try:
+                    points = json.loads(region)
+                    if not isinstance(points, list) or not 3 <= len(points) <= 256:
+                        raise ValueError
+                    for x, y in points:
+                        if not (math.isfinite(x) and math.isfinite(y) and max(abs(x), abs(y)) < 1000):
+                            raise ValueError
+                        polygon.polygon.points.append(Point32(x=float(x), y=float(y)))
+                except (ValueError, TypeError, OverflowError):
+                    return reply(detail='invalid region polygon')
+                if self.region_pub.get_subscription_count() < 1:
+                    return reply(detail='region planner unavailable')
+                self.region_pub.publish(polygon)
+                if not self.region_pub.wait_for_all_acked(rclpy.duration.Duration(seconds=.25)):
+                    return reply(detail='region delivery timeout')
         else:
             msg.run_id = request.run_id
         event = threading.Event()
@@ -165,6 +184,8 @@ class Bridge:
             if key == 'navigate' and result.accepted:
                 reason = (self.drive.admission(epoch) if result.detail.startswith(NAVIGATION_PREFIX)
                           else 'planner mode mismatch')
+                if (region is not None) != result.detail.endswith(' region'):
+                    reason = 'planner region mismatch'
                 if reason or not self.drive.start(result.run_id, epoch):
                     self.clients['navigate/cancel'].call_async(CancelNavigation.Request(run_id=result.run_id))
                     return reply(detail=reason or 'interlock changed during start')
@@ -219,9 +240,10 @@ class Navigation(contracts.RobonixServiceNavigationNavigateServicer,
                  contracts.RobonixServiceNavigationNavigateStatusServicer,
                  contracts.RobonixServiceNavigationNavigateCancelServicer):
     def Navigate(self, request, context):
-        if bridge.pulse and dict(context.invocation_metadata()).get('g1-semantic') != bridge.token:
+        metadata = dict(context.invocation_metadata()) if bridge.pulse else {}
+        if bridge.pulse and metadata.get('g1-semantic') != bridge.token:
             return navigation_pb2.Navigate_Response(detail='use explicit semantic navigation only')
-        return bridge.call('navigate', request, navigation_pb2.Navigate_Response)
+        return bridge.call('navigate', request, navigation_pb2.Navigate_Response, metadata.get('g1-region'))
 
     def GetNavigationStatus(self, request, context):
         return bridge.call('navigate/status', request, navigation_pb2.GetNavigationStatus_Response)

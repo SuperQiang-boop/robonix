@@ -35,27 +35,239 @@ class Planning(unittest.TestCase):
         self.assertEqual(update(.4), (0.,0.,0.))
         self.assertEqual(update(.5), '已到达')
 
+    def test_detour_and_projected_obstacle(self):
+        import numpy as np
+        from grid_plan import Grid
+
+        free = np.ones((30, 30), bool)
+        free[10:21, 11] = False
+        grid = Grid(free, (-.525, -.775), .05, 0.)
+        start, dest = (0., 0.), (.8, 0.)
+        route = [start] + grid.plan(start, dest)[1:-1] + [dest]
+        self.assertFalse(grid.clear_segment(start, dest))
+        with self.assertRaises(ValueError):
+            Approach(pose(0.), pose(.8), grid, [start, dest])
+        a = Approach(pose(0.), pose(.8), grid, route)
+        out = a.update(pose(0.), [2.]*384, (.2, 0., 0.), 0., 0., 0.)
+        self.assertEqual(out[:2], (0., 0.))
+        self.assertEqual(abs(out[2]), .60)
+        for xy in route:
+            aim, _, _ = a.lookahead(xy)
+            self.assertTrue(grid.clear_segment(xy, aim))
+        self.assertIsNone(a.lookahead(start))
+
+        grid.open[:] = True
+        grid.open[16, 11] = False
+        a = Approach(pose(0.), pose(.8), grid, [start, dest])
+        self.assertIn('static corridor blocked: projected segment',
+                      a.update(pose(0.), [2.]*384, (.2, .15, 0.), 0., 0., 0.))
+
+    def test_region_two_turns_right_before_moving(self):
+        import math
+        from pathlib import Path
+        from grid_plan import Grid, PLANNING_RADIUS_M
+
+        path = Path(__file__).resolve().parents[2] / 'pcb_map/grids_2d/5l_lab/map.yaml'
+        grid = Grid.load(path, PLANNING_RADIUS_M)
+        xy, dest = (-5.85958, 2.70854), (-6.675, 2.425)
+        start, goal = pose(xy[0]), pose(dest[0])
+        start.position.y, goal.position.y = xy[1], dest[1]
+        start.orientation.z = math.sin(-2.35541 / 2)
+        start.orientation.w = math.cos(-2.35541 / 2)
+        route = [xy] + grid.plan(xy, dest)[1:-1] + [dest]
+        a = Approach(start, goal, grid, route)
+        for t in (0., .31, .99):
+            out = a.update(start, [2.]*384, (.2, 0., -.25), t, t, 0.)
+            self.assertEqual(out[:2], (0., 0.))
+            self.assertAlmostEqual(out[2], -.53267, places=4)
+
+    def test_side_sway_during_progress_and_true_retreat(self):
+        route = [(i*.05, 0.) for i in range(25)]
+        a = Approach(pose(0.), pose(1.2), Mock(), route)
+        def step(x, y, t):
+            p = pose(x)
+            p.position.y = y
+            return a.update(p, [2.]*384, (.2, 0., 0.), t, t, t)
+        self.assertGreater(step(0., 0., 0.)[0], 0.)
+        self.assertGreater(step(.01, .11, .1)[0], 0.)
+        self.assertGreater(step(.02, .12, .5)[0], 0.)
+        self.assertEqual(step(-.10, .1, .6), (0., 0., 0.))
+        self.assertEqual(step(-.10, .1, 1.), '距离持续增加，已取消')
+
+    def test_pivot_across_old_route_limit_waits_for_replan(self):
+        import math
+        goal = pose(0.)
+        goal.position.y = 1.
+        a = Approach(pose(0.), goal, Mock())
+        for i in range(9):
+            p = pose(min(.4, i * .1))
+            h = math.radians(i * 14)
+            p.orientation.z, p.orientation.w = math.sin(h/2), math.cos(h/2)
+            out = a.update(p, [2.]*384, (.2, 0., .1), i, i, i)
+            self.assertEqual(out[:2], (0., 0.))
+            if i < 8:
+                self.assertTrue(.30 <= out[2] <= .60)
+            else:
+                self.assertEqual(out[2], 0.)
+        self.assertEqual(a.replan_at, 8.25)
+        self.assertEqual(a.update(p, [2.]*384, (.2, 0., 0.), 8.3, 8.3, 8.), (0., 0., 0.))
+        self.assertEqual(a.update(p, [.4]*384, (.2, 0., 0.), 8.4, 8.4, 8.), 'scan clearance')
+
+    def test_offset_requests_new_route_without_aborting(self):
+        a = Approach(pose(0.), pose(1.), Mock())
+        for i in (1, 2):
+            p = pose(0.)
+            p.position.y = .18*i
+            out = a.update(p, [2.]*384, (.2, 0., 0.), i, i, i)
+        self.assertEqual(out, (0., 0., 0.))
+        self.assertEqual(a.replan_at, 2.25)
+        a.grid.clear_segment.return_value = False
+        self.assertIn('measured segment', a.update(p, [2.]*384, (.2, 0., 0.), 3., 3., 3.))
+
+    def test_region_requires_continuous_inside_without_final_yaw(self):
+        import math
+        goal = pose(-5.875)
+        goal.position.y = 2.575
+        goal.orientation.z, goal.orientation.w = math.sin(.5), math.cos(.5)
+        polygon = [(-6.079, 2.658), (-5.936, 2.364), (-5.679, 2.485), (-5.868, 2.787)]
+        p = pose(-6.08)
+        p.position.y = 2.51
+        a = Approach(p, goal, Mock(), region=polygon)
+        def update(x, t):
+            q = pose(x)
+            q.position.y = 2.51
+            q.orientation.z, q.orientation.w = math.sin(.16), math.cos(.16)
+            return a.update(q, [1.]*384, (.15, 0., 0.), t, t, t)
+        for x in (-6.08, -6.05):
+            self.assertGreater(update(x, 0.)[0], 0.)
+            self.assertIn('inside=False', a.diagnostic)
+        self.assertEqual(update(-5.97, .1), (0., 0., 0.))
+        self.assertEqual(update(-5.97, .3), (0., 0., 0.))
+        self.assertEqual(update(-5.97, .5), (0., 0., 0.))
+        self.assertEqual(update(-5.97, .61), '已到达')
+        self.assertIn('inside=True', a.diagnostic)
+        self.assertIn('goal_error_deg=', a.diagnostic)
+        self.assertEqual(update(-6.05, .7), (0., 0., 0.))
+        self.assertIsNotNone(a.replan_at)
+
+    def test_region_one_boundary_does_not_require_center_or_last_segment(self):
+        polygon = [(-7.037, 1.831), (-6.595, 1.510), (-6.395, 1.972),
+                   (-6.897, 2.213), (-7.077, 1.871)]
+        goal = pose(-6.725)
+        goal.position.y = 1.875
+        start = pose(-6.504)
+        start.position.y = 1.734
+        a = Approach(start, goal, Mock(), region=polygon)
+        a.lookahead = Mock(side_effect=AssertionError('must stop on entry'))
+        def update(t, x, y, r=2.):
+            p = pose(x)
+            p.position.y = y
+            return a.update(p, [r]*384, (.2, 0., .1), t, t, t)
+        zero = (0., 0., 0.)
+        self.assertEqual(update(0., -6.504, 1.734), zero)
+        self.assertEqual(update(.25, -6.495, 1.766), zero)
+        self.assertEqual(update(.51, -6.485, 1.763), zero)
+        self.assertIsNone(a.settled)
+        self.assertEqual(update(.60, -6.492, 1.761), zero)
+        self.assertIsNone(a.replan_at)
+        self.assertEqual(update(1.2, -6.492, 1.761), zero)
+        self.assertEqual(update(1.45, -6.492, 1.761), zero)
+        self.assertEqual(update(1.71, -6.492, 1.761), '已到达')
+        self.assertEqual(update(1.8, -6.492, 1.761, .38), 'scan clearance')
+
+    def test_small_overshoot_is_bounded_and_stops_first(self):
+        import math
+        for count in (0, 1, 2):
+            p = pose(0.)
+            p.orientation.z, p.orientation.w = math.sin(.16), math.cos(.16)
+            a = Approach(p, pose(.3), Mock())
+            a.corrections = count
+            self.assertEqual(a.update(p, [1.]*384, (.1, 0., 0.), 0., 0., 0.), (0., 0., -.30))
+            for i, h in enumerate((.10, -.18), 1):
+                q = pose(.02)
+                q.orientation.z, q.orientation.w = math.sin(h/2), math.cos(h/2)
+                q.position.y = .05 if i == 1 else -.02
+                result = a.update(q, [1.]*384, (.1, 0., 0.), i, i, i)
+            if count == 2:
+                self.assertEqual(result, '已越过目标方向')
+            else:
+                self.assertEqual(result, (0., 0., 0.))
+                self.assertEqual(a.corrections, count+1)
+                self.assertEqual(a.replan_at, 2.25)
+
+    def test_auto_limits_taper_and_full_projection(self):
+        def run(distance, cmd):
+            a = Approach(pose(0.), pose(distance), Mock())
+            return a.update(pose(0.), [2.]*384, cmd, 0., 0., 0.)
+        for distance, limit in ((1., .50), (.60, .375), (.40, .25)):
+            self.assertAlmostEqual(run(distance, (1., 0., 0.))[0], limit)
+        self.assertEqual(run(1., (.4, .3, .5)), (.4, .3, .5))
+        self.assertAlmostEqual(run(1., (.1, .4, 0.))[1], .30)
+        self.assertAlmostEqual(run(.35, (.1, .4, 0.))[1], .15)
+        grid = Mock()
+        a = Approach(pose(0.), pose(1.), grid)
+        grid.clear_segment.side_effect = lambda start, end: not (.39 < end[0] < .48)
+        self.assertIn('projected segment', a.update(pose(0.), [2.]*384, (.5,0.,0.), 0.,0.,0.))
+
     def test_no_stale_forward(self):
         a = Approach(pose(0.), pose(1.), Mock())
         def update(t):
             return a.update(pose(0.), [2.]*384, (.2,0.,0.), t, t, 0.)
         self.assertEqual(update(.2)[0], .2)
-        self.assertEqual(update(.35)[0], 0.)
-        self.assertEqual(update(.51), (0., 0., 0.))
-        self.assertEqual(update(1.), (0., 0., 0.))
+        self.assertEqual(update(.35)[0], .2)
+        self.assertEqual(update(.999), (.2, 0., 0.))
+        self.assertEqual(update(1.), 'TEB output stale')
         self.assertEqual(update(1.01), 'TEB output stale')
         self.assertEqual(a.update(pose(.3), [2.]*384, (.2,0.,0.), .1,.1,.1), 'pose discontinuity')
 
 
 @unittest.skipIf(Drive is None, 'source scripts/env.sh for ROS tests')
 class Interlock(unittest.TestCase):
+    def test_replan_replaces_path_and_discards_old_twist(self):
+        from geometry_msgs.msg import Pose, Twist
+        from nav_msgs.msg import Odometry
+        from builtin_interfaces.msg import Time
+        from preview import Preview, TEB
+        odom, goal = Odometry(), Pose()
+        odom.pose.pose.position.x = .4
+        goal.position.x = 1.
+        node = Mock(data={'/baselink2map': (3., odom), TEB+'cmd_vel': (2., Twist())})
+        node.get_clock.return_value.now.return_value.to_msg.return_value = Time()
+        node.grid.plan.return_value = [(.4, 0.), (.65, 0.), (1., 0.)]
+        self.assertEqual(Preview.plan(node, goal), 3)
+        node.grid.plan.assert_called_once_with((.4, 0.), (1., 0.))
+        self.assertEqual(node.path.publish.call_args.args[0].poses[0].pose.position.x, .4)
+        self.assertNotIn(TEB+'cmd_vel', node.data)
+        self.assertEqual(node.path_outputs, 0)
+        node.grid.plan.side_effect = ValueError('no path')
+        with self.assertRaisesRegex(ValueError, 'no path'):
+            Preview.plan(node, goal)
+        node.path.publish.assert_called_once()
+
+    def test_turn_feedback_log(self):
+        from nav_msgs.msg import Odometry
+        d = Drive(Mock(), {'navigate/cancel': Mock(), 'navigate/status': Mock()}, '/missing')
+        msg = Odometry()
+        msg.twist.twist.angular.z = -.12
+        d.odom(msg)
+        d.report('原地右转', 0., 0., -.30, d.feedback)
+        log = d.node.get_logger().info.call_args.args[0]
+        self.assertIn('mode=原地右转 cmd=(0.000,0.000,-0.300)', log)
+        self.assertIn('odom=(0.000,0.000,-0.120)', log)
+
     def test_command(self):
         data = dict(run='a', velocity=[.12, 0., .1], age=.1, stamp=10.)
         self.assertEqual(command(data,'a',10.05)[0], .12)
-        for change in (dict(run='b'), dict(stamp=9.), dict(velocity=[.5,0.,0.])):
+        for v in ([.5, 0., 0.], [.4, .3, .5], [0., 0., -.6]):
+            self.assertEqual(tuple(command(dict(data, velocity=v),'a',10.05)), tuple(v))
+        for change in (dict(run='b'), dict(stamp=9.), dict(velocity=[.51,0.,0.]),
+                       dict(velocity=[0.,.31,0.]), dict(velocity=[0.,0.,.61]),
+                       dict(velocity=[.5,.1,0.])):
             with self.assertRaises(ValueError):
                 command(dict(data, **change), 'a', 10.05)
-        self.assertEqual(command(dict(data, age=.29), 'a', 10.05)[0], 0.)
+        self.assertEqual(command(dict(data, age=.94), 'a', 10.05)[0], .12)
+        self.assertEqual(command(dict(data, age=.96), 'a', 10.05)[0], 0.)
+        self.assertEqual(command(dict(data, age=1.), 'a', 10.)[0], 0.)
 
     def test_timeout_pause_and_resume(self):
         from unittest.mock import patch
@@ -63,7 +275,7 @@ class Interlock(unittest.TestCase):
         d.interlock = Mock(return_value='')
         self.assertTrue(d.start('a', 0))
         d.tick()
-        for age, velocity in ((.6, 0.), (.1, .2)):
+        for age, velocity in ((1.01, 0.), (.6, .2), (.1, .2)):
             reply = d.future.result.return_value
             reply.state = 'RUNNING'
             reply.detail = json.dumps(dict(run='a', velocity=[.2,0.,0.], age=age, stamp=10.))
@@ -71,23 +283,38 @@ class Interlock(unittest.TestCase):
                 d.tick()
             self.assertEqual(d.pub.publish.call_args.args[0].linear.x, velocity)
             self.assertEqual(d.run, 'a')
-        self.assertIn('zero=TEB age', d.node.get_logger().info.call_args.args[0])
+        entries = [call.args[0] for call in d.node.get_logger().info.call_args_list]
+        self.assertTrue(any('zero=TEB age' in entry for entry in entries))
+        self.assertIn('cmd=(0.200,0.000,0.000)', entries[-1])
 
     def test_late_scan_stops_output_and_obstacle_aborts(self):
         d = Drive(Mock(), {'navigate/cancel':Mock(), 'navigate/status':Mock()}, '/missing')
         d.run = 'a'
         import time
         d.scan = time.monotonic()
-        scan = SimpleNamespace(header=SimpleNamespace(frame_id='livox_frame',
-                               stamp=SimpleNamespace(sec=10, nanosec=0)), ranges=[1.]*384)
+        from sensor_msgs.msg import LaserScan
+        import math
+        scan = LaserScan(angle_min=-math.pi, angle_increment=math.pi/192, ranges=[1.]*384)
+        scan.header.frame_id = 'livox_frame'
+        scan.header.stamp.sec = 10
+        d.markers = Mock()
         from unittest.mock import patch
         with patch('control.drive.time.time', return_value=10.41):
             d.obstacle(scan)
             self.assertTrue(d.late)
             self.assertEqual(d.pub.publish.call_args.args[0].linear.x, 0.)
-            scan.ranges[3] = .4
+            d.markers.publish.assert_not_called()
+            scan.ranges[3] = .45
+            scan.ranges[288] = .391
             d.obstacle(scan)
             self.assertFalse(d.run)
+            self.assertEqual(d.pub.publish.call_args.args[0].linear.x, 0.)
+            dot, label = d.markers.publish.call_args.args[0].markers
+            self.assertEqual(dot.header, scan.header)
+            self.assertAlmostEqual(dot.pose.position.x, 0., places=6)
+            self.assertAlmostEqual(dot.pose.position.y, .391, places=6)
+            self.assertEqual(label.text, 'STOP 0.391 m')
+            self.assertEqual(label.lifetime.sec, 15)
 
     def test_admission_waits_only_for_late_scan(self):
         from unittest.mock import patch

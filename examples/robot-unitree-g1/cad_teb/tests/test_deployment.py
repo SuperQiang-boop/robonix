@@ -32,9 +32,11 @@ class PreviewDeployment(unittest.TestCase):
             points = robot['footprint']['points']
             for a, b in zip(points, points[1:] + points[:1]):
                 edge_distance = abs(a[0]*b[1] - a[1]*b[0]) / math.dist(a, b)
-                self.assertGreaterEqual(edge_distance + .025, .35 + .05 / math.sqrt(2) - 1e-9)
+                self.assertAlmostEqual(edge_distance + .025, deployment.PLANNING_RADIUS_M + .05 / math.sqrt(2))
             self.assertIn('Scene display name', (out/'soma.yaml').read_text())
             self.assertEqual(data['env']['SCENE_DATA_DIR'], str(root/'rbnx-build/data/scene/5l_lab'))
+            self.assertEqual(data['env']['SCENE_RESTORE_ANNOTATIONS'], '1')
+            self.assertEqual(data['env']['SCENE_ANNOTATIONS_DIR'], '/data/robonix/cad_annotations')
             self.assertNotIn('SCENE_OBJECT_MEMORY_DB', data['env'])
             for flag in ('G1_ALLOW_MOTION', 'G1_ARM_ACTIONS_ENABLED'):
                 self.assertEqual(data['env'][flag], 'false')

@@ -909,11 +909,31 @@ async def goal_region(req: GoalRegion_Request) -> GoalRegion_Response:
             yaw=0.0,
             reason="occupancy_grid frame is unknown",
         )
+    center_only = os.environ.get("SCENE_REGION_CENTER_ONLY") == "1"
+    headings = room_yaw_candidates(region.points)
+    if center_only:
+        if region.theta is not None:
+            headings = (region.theta,)
+        else:
+            robot = _robot(await _registry().snapshot())
+            if (robot is None or robot.pose.frame_id != grid_frame
+                    or not 0 <= time.time() - robot.last_seen <= 2.0):
+                return GoalRegion_Response(
+                    reachable=False, x=0., y=0., yaw=0.,
+                    reason="fresh robot pose required to choose region heading",
+                )
+            # A default map yaw of zero can force a U-turn after entering a region.
+            pose = robot.pose
+            cx, cy = polygon_centroid(region.points)
+            heading = (pose.yaw if point_in_polygon(pose.x, pose.y, region.points)
+                       else math.atan2(cy - pose.y, cx - pose.x))
+            headings = (heading, *headings)
     found = room_goal(
         msg,
         region.points,
         footprint,
-        yaw_candidates=room_yaw_candidates(region.points),
+        yaw_candidates=headings,
+        center_only=center_only,
     )
     if found is None:
         return GoalRegion_Response(

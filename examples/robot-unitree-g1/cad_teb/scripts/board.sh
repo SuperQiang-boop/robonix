@@ -18,5 +18,5 @@ if ! "${remote[@]}" docker exec "$container" test -r /tmp/g1_idl/install/local_s
         tar cf - -C "$ws" src/map src/navigation | "${remote[@]}" 'docker exec -i g1_p0_retry bash -c "set -e; mkdir -p /tmp/g1_idl; cd /tmp/g1_idl; tar xf -; source /opt/ros/humble/setup.bash; export PATH=/usr/bin:/bin OPENBLAS_NUM_THREADS=1 MAKEFLAGS=-j2; colcon build --base-paths src --packages-select map navigation --parallel-workers 1 --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3 -DPYTHON_EXECUTABLE=/usr/bin/python3"'
     fi
 fi
-tar cf - cad_teb/{grid_plan.py,preview.py,control/planning.py,control/steering.py,scripts/rk-preview.sh} -C pcb_map/grids_2d 5l_lab/map.{pgm,yaml} |
+tar cf - cad_teb/{grid_plan.py,preview.py,control/planning.py,control/steering.py,control/stop_marker.py,scripts/rk-preview.sh} -C pcb_map/grids_2d 5l_lab/map.{pgm,yaml} -C "$PWD/../../system/scene" scene_service/geometry.py |
     "${remote[@]}" "docker exec -i -e ROS_DOMAIN_ID=$domain $container bash -c 'set -e; mkdir -p /tmp/preview$domain; cd /tmp/preview$domain; tar xf -; $limit bash cad_teb/scripts/rk-preview.sh'"

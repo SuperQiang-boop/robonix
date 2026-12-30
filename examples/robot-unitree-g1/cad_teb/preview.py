@@ -3,6 +3,7 @@ import array
 import json
 from rcl_interfaces.msg import Log
 from control.planning import Approach, Timing, NAVIGATION_PREFIX
+from control.stop_marker import MarkerArray, show_stop
 import math
 import os
 
@@ -14,7 +15,7 @@ import uuid
 from pathlib import Path as FilePath
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PolygonStamped, PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from navigation.srv import Navigate, GetNavigationStatus, CancelNavigation
 from rclpy.node import Node
@@ -53,6 +54,9 @@ class Preview(Node):
         self.state = ''
         self.detail = ''
         self.pending = None
+        self.markers = self.create_publisher(MarkerArray, '/cad_teb/scan_stop', 1)
+        self.create_subscription(PolygonStamped, '/cad_teb/region',
+                                 lambda m: self.record('/cad_teb/region', m), 1)
         self.path = self.create_publisher(Path, TEB+'path', 1)
         self.stop = self.create_client(Trigger, TEB+'cancel_planning')
         for topic, cls in [('/baselink2map', Odometry), ('/cad_scan_fusion', LaserScan),
@@ -92,6 +96,7 @@ class Preview(Node):
         now = time.monotonic()
         if topic == TEB+'cmd_vel' and self.state == 'RUNNING' and not self.pending:
             self.stats.output(now)
+            self.path_outputs += 1
         self.data[topic] = now, msg
 
     def valid(self):
@@ -113,6 +118,23 @@ class Preview(Node):
                 and len(scan.ranges) == 384 and .8 <= self.data['/localization_3d_confidence'][1].data <= 1
                 and self.stop.service_is_ready())
 
+    def plan(self, goal, region=None, corrections=0):
+        pose = self.data['/baselink2map'][1].pose.pose
+        p, g = pose.position, goal.position
+        points = self.grid.plan((p.x, p.y), (g.x, g.y))
+        path = route_message(p, goal, points, self.get_clock().now().to_msg())
+        route = [(pt.pose.position.x, pt.pose.position.y) for pt in path.poses]
+        approach = Approach(pose, goal, self.grid, route, region)
+        approach.corrections = corrections
+        if not self.valid():
+            raise ValueError('stale data after planning')
+        self.approach = approach
+        self.data.pop(TEB+'cmd_vel', None)
+        self.path.publish(path)
+        self.path_at = time.monotonic()
+        self.path_outputs = 0
+        return len(points)
+
     def navigate(self, req, res):
         if self.state == 'RUNNING' or self.pending:
             res.detail = 'busy or cancel unconfirmed'
@@ -128,19 +150,25 @@ class Preview(Node):
                 if (req.goal.header.frame_id != 'map' or not .98 < math.hypot(q.x,q.y,q.z,q.w) < 1.02
                         or not all(map(math.isfinite, (*xy, *dest, goal.position.z)))):
                     raise ValueError('invalid map goal')
-                points = self.grid.plan(xy, dest)
-                if not self.valid():
-                    raise ValueError('stale data after planning')
-                path = route_message(start, goal, points, self.get_clock().now().to_msg())
-                self.data.pop(TEB+'cmd_vel', None)
-                self.approach = Approach(self.data['/baselink2map'][1].pose.pose, goal, self.grid)
+                region = None
+                sample = self.data.pop('/cad_teb/region', None)
+                if self.live and sample and sample[1].header == req.goal.header:
+                    from scene_service.geometry import point_in_polygon
+                    region = [(p.x, p.y) for p in sample[1].polygon.points]
+                    if (time.monotonic()-sample[0] > 1. or not 3 <= len(region) <= 256
+                            or not all(math.isfinite(v) for pt in region for v in pt)
+                            or not point_in_polygon(*dest, region)):
+                        raise ValueError('invalid region for goal')
+                count = self.plan(goal, region)
+                self.log_at = 0.
                 self.stats = Timing()
                 self.started = self.report_at = time.monotonic()
-                self.path.publish(path)
                 self.run_id = uuid.uuid4().hex
                 self.state = 'RUNNING'
-                self.detail = (f'{NAVIGATION_PREFIX} {len(points)} A* cells' if self.live else
-                               f'preview only, {len(points)} A* cells; no motion')
+                self.detail = (f'{NAVIGATION_PREFIX} {count} A* cells' if self.live else
+                               f'preview only, {count} A* cells; no motion')
+                if region:
+                    self.detail += ' region'
                 res.accepted, res.run_id, res.detail = True, self.run_id, self.detail
             except ValueError as exc:
                 res.detail = str(exc)
@@ -187,13 +215,21 @@ class Preview(Node):
             self.state, self.detail = 'FAILED', 'TEB cancel unconfirmed; locked'
             return
         if now - self.report_at >= 1:
-            self.get_logger().info(f'{self.run_id} {self.stats.report()}')
+            sample = self.data.get(TEB+'cmd_vel')
+            raw = ''
+            if sample:
+                v = sample[1]
+                raw = f' raw_vx={v.linear.x:.4f} raw_wz={v.angular.z:.4f}'
+            self.get_logger().info(f'{self.run_id} {self.stats.report()}{raw}')
             self.report_at = now
-        if not self.valid() or now-self.started > (35 if self.live else 10):
-            self.finish('timeout or input lost')
+        if now-self.started > (35 if self.live else 10):
+            self.finish(f'navigation timeout after {now-self.started:.2f} s')
             return
-        if not self.stats.count:
-            if now-self.started > (1.5 if self.live else 1.0):
+        if not self.valid():
+            self.finish('navigation input lost')
+            return
+        if TEB+'cmd_vel' not in self.data:
+            if now-self.path_at > (1.5 if self.live and not self.stats.count else 1.0):
                 self.finish('no TEB output')
             return
         at, m = self.data[TEB+'cmd_vel']
@@ -222,11 +258,38 @@ class Preview(Node):
                 self.count_publishers(TEB+'cmd_vel') != 1):
             self.finish('temperature, pose, scan or TEB unavailable')
             return
+        steering = self.approach.steering
+        was_paused = steering.away is not None
         result = self.approach.update(odom.pose.pose, scan.ranges, cmd, now, pose_at, at)
+        if self.approach.diagnostic and (now >= self.log_at or isinstance(result, str)
+                                         or self.approach.replan_at is not None):
+            self.get_logger().info(f'{self.run_id} {steering.mode} {self.approach.diagnostic}')
+            self.log_at = now + .25
+        if steering.away is not None and (not was_paused or isinstance(result, str)):
+            pos = odom.pose.pose.position
+            dest = self.approach.route[-1]
+            self.get_logger().info(
+                f'{self.run_id} xy=({pos.x:.3f},{pos.y:.3f}) goal_m={math.dist((pos.x, pos.y), dest):.3f} '
+                f'remaining_m={self.approach.remaining:.3f} best_m={steering.best:.3f} '
+                f'cursor={self.approach.cursor}')
         if isinstance(result, str):
             self.finish(result, 'SUCCEEDED' if result == '已到达' else 'FAILED')
+            if result == 'scan clearance' and all(map(math.isfinite, scan.ranges)):
+                show_stop(self, self.markers, scan)
             return
-        if self.stats.count < 2 and any(result):
+        if self.approach.replan_at is not None and pose_at >= self.approach.replan_at:
+            p = odom.pose.pose.position
+            self.detail = '等待新路径的 TEB 输出'
+            try:
+                old = self.approach
+                count = self.plan(old.goal, old.region, old.corrections)
+            except ValueError as exc:
+                self.finish(f'replan failed at ({p.x:.3f},{p.y:.3f}): {exc}')
+                return
+            self.get_logger().info(
+                f'{self.run_id} replan at ({p.x:.3f},{p.y:.3f}) {count} A* cells after {steering.mode}')
+            return
+        if self.path_outputs < 2 and any(result):
             return
         self.detail = json.dumps(dict(run=self.run_id, velocity=result, stamp=time.time(),
                                       age=now-at, mode=self.approach.steering.mode))

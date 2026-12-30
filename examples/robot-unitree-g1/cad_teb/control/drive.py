@@ -11,7 +11,9 @@ from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
-from .planning import NAVIGATION_PREFIX
+from .planning import NAVIGATION_PREFIX, TEB_MAX_AGE_S
+from .steering import AUTO_LINEAR, AUTO_LATERAL, AUTO_PIVOT
+from .stop_marker import MarkerArray, show_stop
 
 
 def command(packet, run, now):
@@ -19,9 +21,10 @@ def command(packet, run, now):
     delay = now - packet['stamp']
     if (packet['run'] != run or not -.05 <= delay <= .18 or
             not 0 <= packet['age'] <= 2. or
-            not (0 <= x and math.hypot(x, y) <= .250001 and abs(y) <= .15 and abs(w) <= .30)):
+            not (0 <= x and math.hypot(x, y) <= AUTO_LINEAR + 1e-6
+                 and abs(y) <= AUTO_LATERAL and abs(w) <= AUTO_PIVOT)):
         raise ValueError('expired or invalid TEB command')
-    if packet['age'] + max(delay, 0.) > .30:
+    if packet['age'] + max(delay, 0.) >= TEB_MAX_AGE_S:
         return 0., 0., 0.
     return x, y, w
 
@@ -39,7 +42,11 @@ class Drive:
         self.late = False
         self.pause_reason = None
         self.scan_age = 0.
+        self.measured = None
+        self.last_mode = None
+        self.report_at = 0.
         self.epoch = 0
+        self.markers = node.create_publisher(MarkerArray, '/cad_teb/scan_stop', 1)
         self.pub = node.create_publisher(Twist, '/g1_manual/limited_twist', 1)
         node.create_subscription(Twist, '/g1_manual/request', self.manual, 1)
         node.create_subscription(Odometry, '/g1_standby/odom', self.odom, qos_profile_sensor_data)
@@ -47,7 +54,20 @@ class Drive:
         node.create_timer(.05, self.tick)
 
     def odom(self, msg):
+        self.measured = msg.twist.twist
         self.feedback = time.monotonic()
+
+    def report(self, mode, x, y, w, now):
+        if mode == self.last_mode and now < self.report_at:
+            return
+        self.last_mode = mode
+        self.report_at = now + .5
+        v = self.measured
+        feedback = ('unavailable' if v is None else
+                    f'({v.linear.x:.3f},{v.linear.y:.3f},{v.angular.z:.3f})')
+        self.node.get_logger().info(
+            f'{self.run} mode={mode} cmd=({x:.3f},{y:.3f},{w:.3f}) '
+            f'odom={feedback} feedback_age_ms={1000*(now-self.feedback):.1f}')
 
     def obstacle(self, msg):
         stamp = msg.header.stamp
@@ -68,6 +88,8 @@ class Drive:
                 self.late = False
                 if self.run or self.manual_until:
                     self.abort(reason)
+                    if reason.startswith('scan clearance'):
+                        show_stop(self.node, self.markers, msg)
                 else:
                     self.epoch += 1
                 return
@@ -120,6 +142,7 @@ class Drive:
         self.pub.publish(Twist())
         if self.run and reason != self.pause_reason:
             self.pause_reason = reason
+            self.report(reason, 0., 0., 0., time.monotonic())
             timing = '' if age is None else f' command_age_ms={age*1000:.1f}'
             self.node.get_logger().info(
                 f'{self.run} zero={reason} scan_delay_ms={self.scan_age*1000:.1f}{timing}')
@@ -146,6 +169,7 @@ class Drive:
                 return False
             self.pause_reason = None
             self.run = run
+            self.last_mode = None
             self.future = None
             self.last = self.started = time.monotonic()
             self.moving = False
@@ -205,13 +229,14 @@ class Drive:
                 if self.late or x == y == w == 0:
                     age = packet['age'] + max(0., wall-packet['stamp'])
                     reason = 'late scan' if self.late else (
-                        'TEB age' if age > .30 else packet.get('mode', 'planner zero'))
+                        'TEB age' if age >= TEB_MAX_AGE_S else packet.get('mode', 'planner zero'))
                     self.zero(reason, age)
                 else:
                     self.pause_reason = None
                     out = Twist()
                     out.linear.x, out.linear.y, out.angular.z = x, y, w
                     self.pub.publish(out)
+                    self.report(packet.get("mode", "TEB"), x, y, w, now)
             else:
                 self.zero(reply.detail)
                 if self.moving and reply.detail.startswith(NAVIGATION_PREFIX):

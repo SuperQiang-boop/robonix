@@ -683,3 +683,7 @@ From the repository root, run the Scene checks with the Python test dependencies
 python3 -m pytest -q system/scene/tests/test_outdoor.py system/scene/tests/test_outdoor_navigation.py system/scene/tests/test_satellite.py system/scene/tests/test_web_live_views.py
 node --test system/scene/tests/outdoor*.test.cjs
 ```
+
+Set `SCENE_REGION_CENTER_ONLY=1` when region polygons mark target areas for the robot center. The full Soma footprint must still clear occupied, unknown and out-of-map cells. By default the entire footprint must also fit inside the polygon.
+
+Set `SCENE_RESTORE_ANNOTATIONS=1` to reload regions and POIs for the localized map when its lifecycle supplies a generation. This leaves object restoration unchanged.

@@ -46,6 +46,32 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(drive.block_until, float('inf'))
         self.assertTrue(self.bridge.ready())
 
+    def test_region_needs_matching_board_ack_before_motion(self):
+        import navigation_pb2
+        from navigation.srv import Navigate
+        self.bridge.thread.is_alive.return_value = True
+        pub = self.bridge.region_pub
+        pub.get_subscription_count.return_value = 1
+        drive = self.bridge.drive
+        drive.admission = Mock(return_value='')
+        drive.start = Mock(return_value=True)
+        future = self.bridge.clients['navigate'].call_async.return_value
+        future.add_done_callback.side_effect = lambda cb: cb(future)
+        future.result.return_value = Navigate.Response(
+            accepted=True, run_id='test', detail='navigation, 5 A* cells')
+        from builtin_interfaces.msg import Time
+        self.bridge.node.get_clock.return_value.now.return_value.to_msg.return_value = Time(sec=3)
+        req = navigation_pb2.Navigate_Request()
+        req.goal.header.frame_id = 'map'
+        result = self.bridge.call('navigate', req, dict, '[[0,0],[1,0],[0,1]]')
+        self.assertEqual(result['detail'], 'planner region mismatch')
+        drive.start.assert_not_called()
+        self.bridge.clients['navigate/cancel'].call_async.assert_called_once()
+        future.result.return_value.detail += ' region'
+        self.assertTrue(self.bridge.call('navigate', req, dict, '[[0,0],[1,0],[0,1]]')['accepted'])
+        drive.start.assert_called_once()
+        self.assertEqual(pub.publish.call_args.args[0].header.stamp.sec, 3)
+
     def test_dead_executor_rejects_before_dispatch(self):
         self.bridge.thread.is_alive.return_value = False
         self.assertFalse(self.bridge.ready())

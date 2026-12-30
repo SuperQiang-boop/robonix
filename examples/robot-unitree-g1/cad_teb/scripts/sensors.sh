@@ -6,6 +6,7 @@ log="${G1_PREVIEW_LOG:-$PWD/../logs/sensors-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$log"
 echo "$log"
 camera_script="$PWD/scripts/camera.sh"
+cad_dir=$PWD
 cd "$log"
 rk=${RK_HOST:-orangepi@192.168.123.200}
 nx=${NX_HOST:-unitree@192.168.123.164}
@@ -32,6 +33,8 @@ done
 RK
 }
 perception() {
+tar -C "$cad_dir" -cf - cad_fusion.py |
+    ssh -o BatchMode=yes -o ConnectTimeout=4 "$rk" 'docker cp - g1_nav_integrated:/tmp/'
 ssh -o BatchMode=yes -o ConnectTimeout=4 "$rk" 'bash -s' >restart-cad.log 2>&1 <<'RK'
 set -e
 c=g1_nav_integrated
@@ -41,7 +44,16 @@ date -Is
 docker start "$c"
 trap 'docker stop -t 3 "$c"' EXIT
 docker exec -i -e ROS_DOMAIN_ID=87 -e PYTHONDONTWRITEBYTECODE=1 "$c" bash -s <<'CAD'
-bash /ros2_integrated/scripts/node.sh cad &
+set -e
+source /ros2_integrated/scripts/env.sh
+export CAD_BENCH_DIR=/ros2_integrated/src/cad_ros2 CAD_NODE_SCRIPT=/tmp/cad_fusion.py
+export FASTRTPS_DEFAULT_PROFILES_FILE=/ros2_integrated/config/fusion_cad_udp.xml
+export CAD_CPUSET=4,5 OMP_NUM_THREADS=2 ROS2_SETUP=/opt/ros/humble/setup.bash
+export PYTHONPATH="$CAD_BENCH_DIR:$PYTHONPATH"
+cd "$CAD_BENCH_DIR"
+bash deploy/run_ros2_rknn_candidate_hybrid.sh --ros-args -r __node:=cad_rknn_fusion \
+    --params-file /ros2_integrated/config/cad/cad_fusion_params.yaml \
+    -p "config:=$CAD_BENCH_DIR/config/simple_single_deploy_10m.yaml" &
 p=$!
 for ((i=0;i<1740;i++));do
  if ! read -r status </sys/class/nvme/nvme0/state || [[ $status != live ]] || ! read -r size </sys/block/nvme0n1/size || [[ $size != 4000797360 ]];then echo "DISK FAULT";break;fi

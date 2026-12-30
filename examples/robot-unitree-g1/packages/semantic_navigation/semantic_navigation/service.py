@@ -123,15 +123,16 @@ def _resolve_config_path(value: object) -> Path:
     return Path(deployment) / path
 
 
-def _navigation_stub(contract_id: str, stub_name: str):
+def _navigation_stub(contract_id: str, stub_name: str, provider=None):
+    provider = provider or _navigation_provider_id
     caps = ATLAS.find_capability(
         contract_id=contract_id,
         transport=Transport.GRPC,
-        provider_id=_navigation_provider_id,
+        provider_id=provider,
     )
     if len(caps) != 1:
         raise RuntimeError(
-            f"expected one {_navigation_provider_id!r} provider for {contract_id}, found {len(caps)}"
+            f"expected one {provider!r} provider for {contract_id}, found {len(caps)}"
         )
     connection = ATLAS.connect_capability(
         consumer_id=skill.id,
@@ -162,27 +163,50 @@ def _call_navigate(target: Landmark):
         request.goal.pose.orientation.z = math.sin(target.yaw / 2.0)
         request.goal.pose.orientation.w = math.cos(target.yaw / 2.0)
         if _semantic_token:
-            return stub.Navigate(request, timeout=_rpc_timeout_s, metadata=(("g1-semantic", _semantic_token),))
+            metadata = [("g1-semantic", _semantic_token)]
+            if target.id.startswith("scene.region.") and target.region:
+                metadata.append(("g1-region", json.dumps(target.region, allow_nan=False)))
+            return stub.Navigate(request, timeout=_rpc_timeout_s, metadata=tuple(metadata))
         return stub.Navigate(request, timeout=_rpc_timeout_s)
     finally:
         channel.close()
         connection.close()
 
 
-def _call_status(nav_run_id: str, *, timeout_s: float | None = None):
+def _inside_region(region, timeout):
+    import map_pb2
+    from scene_service.geometry import point_in_polygon
+
+    connection, channel, stub = _navigation_stub(
+        "robonix/service/map/get_pose", "RobonixServiceMapGetPoseStub", _mapping_provider_id
+    )
+    try:
+        pose = stub.GetPose(map_pb2.GetPose_Request(), timeout=timeout)
+        return pose.ok and pose.frame_id == "map" and point_in_polygon(pose.x, pose.y, region)
+    finally:
+        channel.close()
+        connection.close()
+
+
+def _call_status(run: RunSnapshot, *, timeout_s: float | None = None):
     connection, channel, stub = _navigation_stub(
         "robonix/service/navigation/navigate/status",
         "RobonixServiceNavigationNavigateStatusStub",
     )
     try:
-        request = navigation_pb2.GetNavigationStatus_Request(run_id=nav_run_id)
-        return stub.GetNavigationStatus(
-            request,
-            timeout=_rpc_timeout_s if timeout_s is None else timeout_s,
-        )
+        request = navigation_pb2.GetNavigationStatus_Request(run_id=run.nav_run_id)
+        timeout = _rpc_timeout_s if timeout_s is None else timeout_s
+        response = stub.GetNavigationStatus(request, timeout=timeout)
     finally:
         channel.close()
         connection.close()
+    if _semantic_token and run.region and response.known and response.state == "SUCCEEDED":
+        try:
+            if not _inside_region(run.region, timeout):
+                response.state, response.detail = "FAILED", "定位不可用或机器人中心尚未进入目标区域"
+        except Exception as exc:
+            response.state, response.detail = "FAILED", f"无法确认区域到达: {exc}"
+    return response
 
 
 def _call_cancel(nav_run_id: str, *, timeout_s: float | None = None):
@@ -407,7 +431,7 @@ def _monitor_navigation_status(
             return
         try:
             response = _call_status(
-                run.nav_run_id,
+                run,
                 timeout_s=min(_rpc_timeout_s, 0.5),
             )
             if not response.known:
@@ -479,7 +503,7 @@ def _cancel_run_until_terminal(
 ) -> None:
     outcome = cancel_until_terminal(
         status_call=lambda: _call_status(
-            nav_run_id, timeout_s=min(_rpc_timeout_s, 0.5)
+            _runs.get(semantic_run_id), timeout_s=min(_rpc_timeout_s, 0.5)
         ),
         cancel_call=lambda: _call_cancel(
             nav_run_id, timeout_s=min(_rpc_timeout_s, 0.5)
@@ -697,7 +721,7 @@ def shutdown():
 
 @skill.mcp("robonix/skill/semantic_navigation/navigate_landmark")
 async def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_Response:
-    """Resolve a saved landmark or a visible Scene display name, label or object ID."""
+    """Resolve a saved landmark, a visible Scene object, or a Scene region by name or ID."""
     semantic_run_id = str(uuid.uuid4())
     requested_name = str(req.name).strip()
     _notify_semantic_status(
@@ -762,6 +786,7 @@ async def navigate_landmark(req: NavigateLandmark_Request) -> NavigateLandmark_R
                 current_topic=_lifecycle_topic,
             )
             _runs.reserve(
+                region=target.region if target.id.startswith("scene.region.") else None,
                 landmark_id=target.id,
                 landmark_name=target.name,
                 map_id=active.map_id,
@@ -936,7 +961,7 @@ def landmark_status(
             detail=_run_detail(run),
         )
     try:
-        response = _call_status(run.nav_run_id)
+        response = _call_status(run)
     except grpc.RpcError as exc:
         raise RuntimeError(
             f"Robonix navigation status RPC failed: {exc.code().name}: {exc.details()}"

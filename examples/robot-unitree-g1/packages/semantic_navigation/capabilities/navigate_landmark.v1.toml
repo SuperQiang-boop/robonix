@@ -3,7 +3,7 @@ id      = "robonix/skill/semantic_navigation/navigate_landmark"
 version = "1"
 kind    = "skill"
 idl     = "semantic_navigation/srv/NavigateLandmark.srv"
-description = "Resolve a saved landmark first. In CAD + TEB, also accept a current Scene display name, object ID or unique label and use its approach pose. In real mode this moves the G1."
+description = "Resolve a saved landmark first. In CAD + TEB, also accept a current Scene display name, object ID, unique label, region name or stable region ID. In real mode this moves the G1."
 
 [mode]
 type = "rpc"
