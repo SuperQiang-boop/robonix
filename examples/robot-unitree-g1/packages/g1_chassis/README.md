@@ -149,3 +149,19 @@ locomotion mode. The chassis adapter preserves that mode; it does not issue
 `Start` or `BalanceStand` when it receives a velocity command.
 
 After a latched daemon motion fault, fresh valid odometry/TF remain visible, but motion stays inhibited. Navigation configured with `provider_ids.odom: g1_chassis` requires healthy chassis diagnostics received within 0.5 s before starting or resuming a task and before confirming stopping for a greeting. Rebuild the SDK daemon and ROS adapter and reload navigation together before the next run. Faults require a project restart after checking the SDK connection; successful stop retries never automatically resume walking. Request rate limiting reduces redundant SDK traffic but does not establish or repair the cause of missing SDK replies.
+
+### Wireless G1
+
+The [NX startup guide](../../cad_teb/README.zh-CN.md) covers
+`--nx-check` and `--nx-manual`. With `nx_link: true`, the launcher sets
+`G1_NX_MODE`, `G1_IPC_SOCKET`, `G1_WIFI_SSH`, `NX_HOST` and
+`ROBONIX_DEPLOY_DIR`. Manual use requires a fresh `G1_NX_CONFIRM`.
+SSH carries the adapter packets to eth0 on the NX. The daemon retains its
+300 ms watchdog. A lost session requires a fresh start.
+
+With the NX core, the local adapter reads odometry in read-only mode
+(`G1_ONBOARD_CHECK=1`). The explicit semantic navigation launch sets
+`G1_ONBOARD_CHECK=0`, `G1_NX_CONFIRM=AUTO`, `G1_ALLOW_MOTION=true`
+and a fresh `G1_NAV_TOPIC` matching the configured Twist input.
+Use the launcher in the [NX guide](../../cad_teb/README.zh-CN.md)
+so the STOP heartbeat and the per-session limits are active.

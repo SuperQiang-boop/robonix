@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import threading
 from pathlib import Path
@@ -60,6 +61,7 @@ _package_root = Path(
 ).resolve()
 _helper = _package_root / "rbnx-build" / "sdk" / "install" / "bin" / "g1_arm_action_cli"
 _network_interface = ""
+_nx_socket = None
 _allow_actions = False
 _acknowledgement = ""
 _timeout_s = 15.0
@@ -92,7 +94,7 @@ def _response(action: str, accepted: bool, detail: str):
 @arm.on_init
 def init(config: dict):
     """Validate static config and keep SDK2 unopened until an action call."""
-    global _network_interface, _allow_actions, _acknowledgement, _timeout_s
+    global _nx_socket, _network_interface, _allow_actions, _acknowledgement, _timeout_s
     try:
         _network_interface = str(
             config.get(
@@ -114,7 +116,16 @@ def init(config: dict):
     except (TypeError, ValueError) as exc:
         return Err(f"invalid g1 arm config: {exc}")
 
-    if not _helper.is_file() or not os.access(_helper, os.X_OK):
+    _nx_socket = None
+    if config.get("nx_link") is True:
+        if os.getenv("G1_NX_MODE") != ("manual" if _allow_actions else "check") or (
+            _allow_actions and os.getenv("G1_NX_CONFIRM") != "MANUAL"
+        ):
+            return Err("NX mode or operator confirmation missing")
+        _nx_socket = os.environ["G1_IPC_SOCKET"] + ".arm"
+    elif os.getenv("G1_NX_MODE"):
+        return Err("NX deployment requires nx_link")
+    elif not _helper.is_file() or not os.access(_helper, os.X_OK):
         return Err(f"g1 arm action helper not built: {_helper}")
     if _allow_actions and not _network_interface:
         return Err("network_interface is required when allow_actions=true")
@@ -139,10 +150,22 @@ def _execute_arm_action(req: "g1_arm_pb2.RunArmAction_Request"):
     if action not in ALLOWED_ACTIONS:
         allowed = ", ".join(sorted(ALLOWED_ACTIONS))
         return _response(action, False, f"unsupported action; allowed: {allowed}")
-    if not _allow_actions:
+    if not _allow_actions or os.getenv("G1_ONBOARD_CHECK") == "1":
         return _response(action, False, "G1 arm actions are disabled")
     if _acknowledgement != ACK:
         return _response(action, False, f"exact acknowledgement required: {ACK}")
+
+    if _nx_socket:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.settimeout(_timeout_s)
+                peer.connect(_nx_socket)
+                peer.sendall(action.encode("ascii"))
+                if peer.recv(32) == b"0":
+                    return _response(action, True, "accepted")
+        except OSError as exc:
+            log.error("NX arm link: %s", exc)
+        return _response(action, False, "NX action unconfirmed, do not retry automatically")
 
     env = os.environ.copy()
     lib_dir = _package_root / "rbnx-build" / "sdk" / "install" / "lib"

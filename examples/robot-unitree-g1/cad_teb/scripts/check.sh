@@ -1,5 +1,9 @@
 #!/bin/bash
 set -e
+if [[ ${1:-} == wifi ]]; then
+    export G1_WIFI_PROFILE="$(realpath "$(dirname "$0")/../wifi.xml")"
+    set -- unified
+fi
 case "${1:-live}" in
     unified|object) export ROS_DOMAIN_ID=87 ROBONIX_ATLAS=127.0.0.1:50051 G1_CAD_PREVIEW=1 ;;
     live) export ROS_DOMAIN_ID=87 ROBONIX_ATLAS=127.0.0.1:50187 ;;

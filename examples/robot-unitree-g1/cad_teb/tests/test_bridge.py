@@ -23,6 +23,25 @@ class BridgeTests(unittest.TestCase):
             self.bridge.open()
         self.addCleanup(self.bridge.close)
 
+    def test_laptop_requires_semantic_token_and_forwards_polygon(self):
+        import bridge
+        proxy = bridge.Bridge()
+        proxy.token = 'session'
+        proxy.pulse = None
+        proxy.channel = Mock()
+        proxy.clients['navigate'] = Mock()
+        handler = bridge.Navigation()
+        context = Mock()
+        context.invocation_metadata.return_value = []
+        request = Mock()
+        with patch.object(bridge, 'bridge', proxy):
+            self.assertFalse(handler.Navigate(request, context).accepted)
+            proxy.clients['navigate'].assert_not_called()
+            metadata = [('g1-semantic', 'session'), ('g1-region', '[[0,0],[0,1],[1,0]]')]
+            context.invocation_metadata.return_value = metadata
+            handler.Navigate(request, context)
+            proxy.clients['navigate'].assert_called_once_with(request, timeout=5, metadata=metadata)
+
     def test_status_cancel_and_next_run(self):
         drive = self.bridge.drive
         status = self.bridge.clients['navigate/status']
@@ -89,3 +108,24 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(drive.run)
         self.assertEqual(drive.pub.publish.call_args.args[0].linear.x, 0.)
         cancel.call_async.assert_not_called()
+
+
+class WirelessStopTests(unittest.TestCase):
+    def test_disconnect_zeros_and_cancels_without_resume(self):
+        from control.drive import Drive
+        from control.nx_guard import PULSE
+        node, cancel = Mock(), Mock()
+        clients = {'navigate/status': Mock(), 'navigate/cancel': cancel}
+        with patch.dict(os.environ, G1_NAV_TOPIC='/session/test'):
+            drive = Drive(node, clients, PULSE)
+        drive.run = 'old'
+        with patch('control.drive.fresh', return_value=False):
+            drive.tick()
+        cmd = drive.pub.publish.call_args.args[0]
+        self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0., 0., 0.))
+        self.assertEqual(cancel.call_async.call_args.args[0].run_id, 'old')
+        with patch('control.drive.fresh', return_value=True):
+            drive.tick()
+        self.assertFalse(drive.run)
+        self.assertIn('heartbeat', drive.failed['old'])
+        clients['navigate/status'].call_async.assert_not_called()

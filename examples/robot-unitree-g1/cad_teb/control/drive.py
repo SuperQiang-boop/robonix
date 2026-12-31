@@ -1,6 +1,7 @@
 """Single chassis publisher for explicitly enabled G1 navigation."""
 import json
 import math
+import os
 import threading
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
+from .nx_guard import PULSE, fresh
 from .planning import NAVIGATION_PREFIX, TEB_MAX_AGE_S
 from .steering import AUTO_LINEAR, AUTO_LATERAL, AUTO_PIVOT
 from .stop_marker import MarkerArray, show_stop
@@ -47,8 +49,11 @@ class Drive:
         self.report_at = 0.
         self.epoch = 0
         self.markers = node.create_publisher(MarkerArray, '/cad_teb/scan_stop', 1)
-        self.pub = node.create_publisher(Twist, '/g1_manual/limited_twist', 1)
-        node.create_subscription(Twist, '/g1_manual/request', self.manual, 1)
+        self.onboard = self.pulse == PULSE
+        self.topic = os.environ['G1_NAV_TOPIC'] if self.onboard else '/g1_manual/limited_twist'
+        self.pub = node.create_publisher(Twist, self.topic, 1)
+        if not self.onboard:
+            node.create_subscription(Twist, '/g1_manual/request', self.manual, 1)
         node.create_subscription(Odometry, '/g1_standby/odom', self.odom, qos_profile_sensor_data)
         node.create_subscription(LaserScan, '/cad_scan_fusion', self.obstacle, qos_profile_sensor_data)
         node.create_timer(.05, self.tick)
@@ -105,17 +110,21 @@ class Drive:
 
     def interlock(self, *, running=False):
         now = time.monotonic()
-        try:
-            age = time.time()-self.pulse.stat().st_mtime
-        except OSError:
-            return 'STOP panel unavailable'
-        if not -.05 <= age < .22:
-            return 'STOP heartbeat expired'
+        if self.onboard:
+            if not fresh(self.pulse):
+                return 'STOP heartbeat expired'
+        else:
+            try:
+                age = time.time()-self.pulse.stat().st_mtime
+            except OSError:
+                return 'STOP panel unavailable'
+            if not -.05 <= age < .22:
+                return 'STOP heartbeat expired'
         if now < self.block_until:
             return 'motion blocked'
         if now-self.feedback >= .25:
             return 'chassis feedback expired'
-        if self.pub.get_subscription_count() != 1 or self.node.count_publishers('/g1_manual/limited_twist') != 1:
+        if self.pub.get_subscription_count() != 1 or self.node.count_publishers(self.topic) != 1:
             return 'chassis connection count'
         if now-self.scan >= (.50 if running and self.late else .30):
             return 'fresh scan timeout'
@@ -225,6 +234,9 @@ class Drive:
                 packet = json.loads(reply.detail)
                 wall = time.time()
                 x, y, w = command(packet, self.run, wall)
+                if self.onboard:
+                    scale = max(1., math.hypot(x, y)/.25, abs(y)/.15, abs(w)/.30)
+                    x, y, w = x/scale, y/scale, w/scale
                 self.moving = True
                 if self.late or x == y == w == 0:
                     age = packet['age'] + max(0., wall-packet['stamp'])

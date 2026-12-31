@@ -58,6 +58,8 @@ class Preview(Node):
         self.create_subscription(PolygonStamped, '/cad_teb/region',
                                  lambda m: self.record('/cad_teb/region', m), 1)
         self.path = self.create_publisher(Path, TEB+'path', 1)
+        # Mirror preview paths without adding a consumer to TEB's guarded input.
+        self.display = self.create_publisher(Path, '/cad_teb/display_path', 1) if os.getenv('G1_CAD_AUTO') != '1' else None
         self.stop = self.create_client(Trigger, TEB+'cancel_planning')
         for topic, cls in [('/baselink2map', Odometry), ('/cad_scan_fusion', LaserScan),
                            ('/localization_3d_confidence', Float32), (TEB+'cmd_vel', Twist)]:
@@ -131,6 +133,8 @@ class Preview(Node):
         self.approach = approach
         self.data.pop(TEB+'cmd_vel', None)
         self.path.publish(path)
+        if self.display is not None:
+            self.display.publish(path)
         self.path_at = time.monotonic()
         self.path_outputs = 0
         return len(points)
@@ -222,7 +226,7 @@ class Preview(Node):
                 raw = f' raw_vx={v.linear.x:.4f} raw_wz={v.angular.z:.4f}'
             self.get_logger().info(f'{self.run_id} {self.stats.report()}{raw}')
             self.report_at = now
-        if now-self.started > (35 if self.live else 10):
+        if not self.live and now-self.started > 10:
             self.finish(f'navigation timeout after {now-self.started:.2f} s')
             return
         if not self.valid():

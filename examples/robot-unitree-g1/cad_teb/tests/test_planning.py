@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from control.planning import Approach, Timing
 
@@ -26,6 +26,40 @@ class Planning(unittest.TestCase):
         for t in (25., 75.):
             stats.optimization(f'TEB optimization: total={t}ms')
         self.assertIn('hz=2.00 max_gap_ms=750.0 optimization_samples=2 mean_ms=50.0 max_ms=75.0', stats.report())
+
+    @unittest.skipIf(Drive is None, 'requires ROS interfaces')
+    def test_region_confirmation_across_former_deadline(self):
+        from preview import Preview, TEB, Twist
+
+        node = Mock(state='RUNNING', pending=None, live=True, started=0., report_at=34.65,
+                    log_at=0., run_id='test', path_outputs=2, data={})
+        node.count_publishers.return_value = 1
+        node.drive.side_effect = lambda *args: Preview.drive(node, *args)
+        odom = Mock()
+        odom.pose.pose = pose(0.)
+        node.approach = Approach(pose(0.), pose(.15), Mock(),
+                                 region=[(-.1, -.1), (.2, -.1), (.2, .1), (-.1, .1)])
+        cmd = Twist()
+        cmd.linear.x = .2
+        for t in (34.65, 34.85, 35.05, 35.16):
+            node.data['/baselink2map'] = (t, odom)
+            node.data['/cad_scan_fusion'] = (t, Mock(ranges=[2.]*384))
+            node.data[TEB+'cmd_vel'] = (t, cmd)
+            with patch('preview.time.monotonic', return_value=t), patch('preview.FilePath.read_text', return_value='49000'):
+                Preview.monitor(node)
+            if t < 35.16:
+                node.finish.assert_not_called()
+                self.assertEqual(json.loads(node.detail)['velocity'], [0., 0., 0.])
+        node.finish.assert_called_once_with('已到达', 'SUCCEEDED')
+
+    @unittest.skipIf(Drive is None, 'requires ROS interfaces')
+    def test_preview_still_times_out(self):
+        from preview import Preview
+
+        node = Mock(state='RUNNING', pending=None, live=False, started=0., report_at=10.)
+        with patch('preview.time.monotonic', return_value=10.1):
+            Preview.monitor(node)
+        node.finish.assert_called_once_with('navigation timeout after 10.10 s')
 
     def test_pose_confirmation(self):
         a = Approach(pose(0.), pose(.1), Mock())

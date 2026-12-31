@@ -5,6 +5,7 @@ import os
 import threading
 import time
 
+import grpc
 import map_pb2
 import navigation_pb2
 import rclpy
@@ -34,6 +35,8 @@ topics = {'occupancy_grid': '/map_2d', 'pose': '/cad_teb/pose',
 
 class Bridge:
     def __init__(self):
+        self.channel = None
+        self.token = None
         self.active = False
         self.drive = None
         self.node = None
@@ -79,6 +82,17 @@ class Bridge:
                 and all(c.service_is_ready() for c in self.clients.values()))
 
     def open(self):
+        if kind == 'navigation' and os.getenv('G1_LAPTOP') == '1':
+            self.channel = grpc.insecure_channel('127.0.0.1:50189',
+                options=(('grpc.enable_retries', 0), ('grpc.enable_http_proxy', 0)))
+            grpc.channel_ready_future(self.channel).result(timeout=10)
+            self.clients = {
+                'navigate': contracts.RobonixServiceNavigationNavigateStub(self.channel).Navigate,
+                'navigate/status': contracts.RobonixServiceNavigationNavigateStatusStub(self.channel).GetNavigationStatus,
+                'navigate/cancel': contracts.RobonixServiceNavigationNavigateCancelStub(self.channel).CancelNavigation,
+            }
+            self.active = True
+            return
         self.node = n = rclpy.create_node('cad_teb_' + kind)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(n)
@@ -112,6 +126,10 @@ class Bridge:
 
     def close(self):
         self.active = False
+        if self.channel:
+            self.channel.close()
+            self.channel = None
+            self.clients.clear()
         if self.node:
             if self.drive:
                 self.drive.abort('navigation shutdown')
@@ -125,7 +143,17 @@ class Bridge:
             self.clients.clear()
         return Ok()
 
-    def call(self, key, request, reply, region=None):
+    def call(self, key, request, reply, region=None, context=None):
+        if self.channel:
+            metadata = []
+            if key == 'navigate' and self.token:
+                metadata.append(('g1-semantic', self.token))
+                if region:
+                    metadata.append(('g1-region', region))
+            try:
+                return self.clients[key](request, timeout=5 if key == 'navigate' else 1, metadata=metadata)
+            except grpc.RpcError as exc:
+                return reply(detail=f'NX unavailable ({exc.code().name}), check status before retrying')
         drive = self.drive
         if drive and key == 'navigate/cancel':
             with drive.lock:
@@ -186,6 +214,8 @@ class Bridge:
                           else 'planner mode mismatch')
                 if (region is not None) != result.detail.endswith(' region'):
                     reason = 'planner region mismatch'
+                if context is not None and not context.is_active():
+                    reason = "navigation request expired"
                 if reason or not self.drive.start(result.run_id, epoch):
                     self.clients['navigate/cancel'].call_async(CancelNavigation.Request(run_id=result.run_id))
                     return reply(detail=reason or 'interlock changed during start')
@@ -240,10 +270,10 @@ class Navigation(contracts.RobonixServiceNavigationNavigateServicer,
                  contracts.RobonixServiceNavigationNavigateStatusServicer,
                  contracts.RobonixServiceNavigationNavigateCancelServicer):
     def Navigate(self, request, context):
-        metadata = dict(context.invocation_metadata()) if bridge.pulse else {}
-        if bridge.pulse and metadata.get('g1-semantic') != bridge.token:
+        metadata = dict(context.invocation_metadata()) if bridge.token else {}
+        if bridge.token and metadata.get('g1-semantic') != bridge.token:
             return navigation_pb2.Navigate_Response(detail='use explicit semantic navigation only')
-        return bridge.call('navigate', request, navigation_pb2.Navigate_Response, metadata.get('g1-region'))
+        return bridge.call('navigate', request, navigation_pb2.Navigate_Response, metadata.get('g1-region'), context)
 
     def GetNavigationStatus(self, request, context):
         return bridge.call('navigate/status', request, navigation_pb2.GetNavigationStatus_Response)

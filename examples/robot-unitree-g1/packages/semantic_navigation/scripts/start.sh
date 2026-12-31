@@ -17,7 +17,7 @@ fi
 }
 ROS2_IDL_SETUP="$PKG/rbnx-build/codegen/ros2_idl/install/setup.bash"
 # Share the map message ABI with the running Humble adapter.
-if [[ "${G1_CAD_PREVIEW:-}" == 1 ]]; then
+if [[ ${G1_CAD_PREVIEW:-} == 1 || ( ${G1_CAD_PREVIEW:-} == 0 && ${G1_ONBOARD_CHECK:-} == 0 ) ]]; then
     export PYTHONPATH="${ROBONIX_SOURCE_PATH:-$ROBONIX_API_ROOT/../..}/system/scene:${PYTHONPATH:-}"
     ROS2_IDL_SETUP="$ROBONIX_DEPLOY_DIR/cad_teb/rbnx-build/codegen/ros2_idl/install/local_setup.bash"
 fi

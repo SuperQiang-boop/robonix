@@ -113,6 +113,12 @@ def _daemon_argv(socket_path: str, config: dict) -> list[str]:
     if not network_interface:
         raise ValueError("network_interface is required for real G1 odometry")
     argv.extend(["--state-topic", str(config.get("state_topic", "rt/odommodestate")).strip()])
+    if allow_motion and os.getenv("G1_ONBOARD_CHECK") == "1":
+        raise ValueError("onboard verification is read-only")
+    if allow_motion and os.getenv("G1_ONBOARD_CHECK") == "0":
+        if (os.getenv("G1_NX_CONFIRM") != "AUTO" or os.getenv("G1_ALLOW_MOTION") != "true"
+                or not os.getenv("G1_NAV_TOPIC") or config.get("twist_in_topic") != os.getenv("G1_NAV_TOPIC")):
+            raise ValueError("missing onboard navigation confirmation")
     if allow_motion:
         argv.extend(["--allow-motion", "--motion-ack", "G1_PHYSICAL_MOTION_APPROVED"])
     return argv
@@ -209,11 +215,25 @@ def initialize(config):
 
     if not _is_executable(_adapter_binary):
         return Err(f"adapter not built: {_adapter_binary}")
-    if not _is_executable(_daemon_binary):
+    nx = config.get("nx_link") is True
+    if os.getenv("G1_NX_MODE") and not nx:
+        return Err("NX deployment requires nx_link")
+    if not nx and not _is_executable(_daemon_binary):
         return Err(f"daemon not built: {_daemon_binary}")
 
     # Start the SDK daemon with the deployment's explicit motion gate.
     daemon_env = _daemon_env(socket_path)
+    if nx:
+        live = "--allow-motion" in daemon_argv
+        if os.getenv("G1_NX_MODE") != ("manual" if live else "check") or (
+            live and os.getenv("G1_NX_CONFIRM") != "MANUAL"
+        ):
+            return Err("NX mode or operator confirmation missing")
+        link = Path(os.environ["ROBONIX_DEPLOY_DIR"]) / "cad_teb/nx_link.py"
+        daemon_argv = ["/usr/bin/python3", "-u", str(link), "--socket", socket_path]
+        if live:
+            daemon_argv.append("--live")
+        daemon_env = os.environ.copy()
 
     try:
         _processes.append(

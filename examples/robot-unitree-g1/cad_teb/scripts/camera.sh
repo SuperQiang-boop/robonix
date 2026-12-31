@@ -22,12 +22,12 @@ done
 (( ${#devices[@]} >= 7 )) || exit 1
 echo "D435i: ${devices[*]}"
 name=g1_p0_depth
-limit=1820
+limit=exec
 if [[ ${1:-} == --check ]]; then
     name=g1_p0_depth_check
-    limit=18
+    limit='timeout -k 3 18'
 fi
-docker run -i --name "$name" --rm --network host "${devices[@]}" -v /run/udev:/run/udev:ro -v /home/unitree/g1_camera_direct67_20261106:/camera:ro -e ROS_DOMAIN_ID=87 -e FASTRTPS_DEFAULT_PROFILES_FILE=/camera/dds.xml --entrypoint /bin/bash d435i-webstream:humble -s <<SH
+docker run -i --name "$name" --rm --network host "${devices[@]}" -v /run/udev:/run/udev:ro -v /home/unitree/g1_camera_direct67_20261106:/camera:ro -e RMW_FASTRTPS_PUBLICATION_MODE=ASYNCHRONOUS -e ROS_DOMAIN_ID=87 -e FASTRTPS_DEFAULT_PROFILES_FILE=/camera/dds.xml --entrypoint /bin/bash d435i-webstream:humble -s <<SH
 source /opt/ros/humble/setup.bash
-timeout -k 3 $limit ros2 launch /camera/rs_direct67.launch.py camera_namespace:=g1_depth_preview camera_name:=d435i_preview serial_no:=_338622073997 enable_depth:=true enable_color:=true rgb_camera.color_profile:=640x480x15 enable_infra1:=false enable_infra2:=false enable_gyro:=false enable_accel:=false align_depth.enable:=true pointcloud.enable:=false decimation_filter.enable:=false depth_module.depth_profile:=640x480x15 depth_module.global_time_enabled:=true
+$limit ros2 launch /camera/rs_direct67.launch.py camera_namespace:=g1_depth_preview camera_name:=d435i_preview serial_no:=_338622073997 enable_depth:=true enable_color:=true rgb_camera.color_profile:=640x480x15 enable_infra1:=false enable_infra2:=false enable_gyro:=false enable_accel:=false align_depth.enable:=true pointcloud.enable:=false decimation_filter.enable:=false depth_module.depth_profile:=640x480x15 depth_module.global_time_enabled:=true
 SH

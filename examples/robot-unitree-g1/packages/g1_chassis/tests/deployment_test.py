@@ -172,6 +172,32 @@ class DeploymentTest(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     server.accept()
 
+    def test_onboard_rejects_live_configuration(self):
+        with patch.dict(os.environ, G1_ONBOARD_CHECK="1"):
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                self.provider._daemon_argv("/tmp/test.sock", dict(network_interface="eth0", allow_motion=True))
+
+    def test_onboard_auto_requires_confirmation_and_matching_topic(self):
+        config = dict(network_interface="eth0", allow_motion=True, twist_in_topic="/session/one")
+        with patch.dict(os.environ, G1_ONBOARD_CHECK="0", G1_ALLOW_MOTION="true",
+                        G1_NX_CONFIRM="", G1_NAV_TOPIC="/session/one"):
+            with self.assertRaises(ValueError):
+                self.provider._daemon_argv("/tmp/test.sock", config)
+            with patch.dict(os.environ, G1_NX_CONFIRM="AUTO"):
+                argv = self.provider._daemon_argv("/tmp/test.sock", config)
+                self.assertIn("--allow-motion", argv)
+                config["twist_in_topic"] = "/session/two"
+                with self.assertRaises(ValueError):
+                    self.provider._daemon_argv("/tmp/test.sock", config)
+
+    def test_nx_requires_operator_confirmation(self):
+        config = dict(nx_link=True, network_interface="eth0", allow_motion=True)
+        with patch.dict(os.environ, G1_NX_MODE="manual", G1_NX_CONFIRM=""), \
+             patch.object(self.provider, "_is_executable", return_value=True), \
+             patch.object(self.provider.g1_chassis, "spawn", create=True) as spawn:
+            self.assertIn("confirmation missing", self.provider.initialize(config)[0])
+            spawn.assert_not_called()
+
     def test_adapter_start_failure_cleans_up_daemon(self):
         """Check partial startup failure returns diagnostics and rolls back owned processes."""
         daemon = SimpleNamespace(pid=123, poll=lambda: None)

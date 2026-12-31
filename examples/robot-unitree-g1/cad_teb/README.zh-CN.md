@@ -1,11 +1,109 @@
 # G1 启动指南 · Robonix + CAD + TEB
 
-在笔记本的 Robonix 仓库根目录执行下面的命令。首次部署或更换传感器后，先跑无运控预览。已经完成部署和标定的机器可以直接看[实机启动](#%E5%AE%9E%E6%9C%BA%E5%90%AF%E5%8A%A8)。
+在笔记本的 Robonix 仓库根目录执行下面的命令。首次部署或更换传感器后，先跑无运控预览。NX 无线部署请使用本节的专用命令。
 
 ```bash
 cd examples/robot-unitree-g1
 source /opt/ros/humble/setup.bash
 ```
+
+## 推荐用笔记本统一运行 Robonix
+
+笔记本运行 Client、Atlas、Liaison、Pilot、Executor、Soma、Scene、地图服务和语义导航。模型参数在示例目录的 `env.sh` 统一配置，启动器不把这个文件传到 NX。NX 采集相机图像，在机载有线网络上查询 RK 的规划结果并运行底盘保护。RK3588 负责雷达、定位、地图和 CAD + TEB。笔记本通过 SSH 转发导航目标、状态和取消请求，另传感知预览与 STOP 心跳。动作模式仍需保持 Wi-Fi 在线。
+
+### 只读启动
+
+笔记本和 NX 接同一个 Wi-Fi，NX、RK 和 G1 接机载交换机。默认 NX 无线地址为 `192.168.101.148`，变化时设置 `NX_WIFI_IP`。板端刚启动时运行
+
+```bash
+bash start.sh --cad-teb --wifi --laptop --no-motion
+```
+
+若相机、定位和规划都还在运行，命令末尾加 `--reuse-sensors`。在 RViz2 里核对 5l_lab 红色扫描与墙面，重启定位后用 2D Pose Estimate 按实际位置、朝向重新对齐。等终端显示 `Robonix + NX ready (read-only)`。已有客户端会被复用，未运行时启动 `~/robonix-client/.venv/bin/robonix-client`。
+
+打开 [Client](http://127.0.0.1:7860/#settings)，机器人主机填 `127.0.0.1`，Atlas 填 `50051`，Liaison 留空。可在 [Scene](http://127.0.0.1:50107) 核对区域名。在客户端输入“只预览到区域一的路线并查询结果”。预期返回规划成功，RViz2 可看预览。只读成功仅验证规划。日志看 `logs/unified-*/` 下的 `laptop.log`、`nx.log`、`semantic.log`，各组件日志在 `rbnx-boot/logs/`。
+
+### 现场切换为低速语义导航
+
+先 Ctrl+C 结束只读会话，保留板端感知。只有核对定位、站稳、清场、线缆安全且有人手持独立遥控急停时才执行以下命令。
+
+```bash
+bash start.sh --cad-teb --wifi --laptop --nx-auto --reuse-sensors
+```
+
+按终端提示手动输入 `AUTO`，等 STOP 窗口显示心跳已连接。此时客户端的导航请求可能产生真实移动。仅发送一个已核实的目标，保持 STOP 窗口打开，无需按住 HOLD。前进、横移、旋转上限分别为 0.25 m/s、0.15 m/s、0.30 rad/s。此模式不开放机械臂动作。
+
+实机导航不设总时限。机器人中心进入目标区域后输出零速度，连续 0.5 秒定位都在区域内才报告到达。中途出区会重新规划。请全程观察，长时间没有进展时主动停车。只读预览仍有 10 秒超时。
+
+点 STOP、关闭窗口或心跳超时会中止本轮运控。网络恢复且板端感知仍在时仅恢复只读，旧目标不重放。若设备重启，重新启动感知并核对定位。独立急停须一直可用。更换部署方式前先 Ctrl+C，避免两个启动器争用同一端口。
+
+## 兼容方案：NX 运行 Robonix，笔记本运行 Scene
+
+笔记本和 NX 接同一个 Wi-Fi，NX 的 eth0、RK3588 和 G1 接机载交换机。默认通过 NX 的 192.168.101.148 跳转到 RK 的 192.168.123.200。NX 地址改变时先设置 `NX_WIFI_IP`。在示例目录运行以下命令。
+
+```bash
+bash start.sh --cad-teb --wifi --nx-core --no-motion
+```
+
+1. 等待 RViz2 显示 5l_lab 和实时扫描。每次重启定位后用 2D Pose Estimate 从实际机身位置沿朝向拖动，确认扫描与墙面重合。启动器检查地图、相机 TF 和连续五次定位置信度。
+2. 等待 `NX + Scene ready (read-only)`。打开 [Scene](http://127.0.0.1:50107) 查看标注。在第二个终端进入同一目录，运行 `bash cad_teb/scripts/nx-verify.sh`，检查里程计、定位、中文地标和区域目标。此检查只解算坐标，不下发导航或动作。
+3. 用 Ctrl+C 停止核心和 Scene。相机、定位、CAD 和规划没有固定运行时限，独立留在板端。复用时追加 `--reuse-sensors`。板端重启后重新加载感知和定位。
+
+### 从笔记本连接 Robonix Client
+
+在笔记本运行客户端，打开[连接设置](http://127.0.0.1:7860/#settings)。机器人主机填 `127.0.0.1`，Atlas 端口填 `50051`，Liaison 端点留空后保存。启动器通过 SSH 将 NX 的 Atlas、Liaison 和 Executor 转发到笔记本回环地址。启动器退出时连接会关闭。
+
+客户端应能显示组件状态和活动计划。Pilot 当前使用离线配置，聊天和语音控制仍需配置模型及相应音频服务。连接成功不代表实机运控已启用。
+
+### 无线低速语义导航（待实机验收）
+
+只读检查通过、现场确认定位与朝向正确、机器人站稳、测试路线清空且有人持独立急停后，结束只读启动，保留感知。在同一目录执行以下命令。
+
+```bash
+bash start.sh --cad-teb --wifi --nx-core --nx-auto --reuse-sensors
+```
+
+按提示输入 `AUTO`。等待 STOP 窗口显示心跳已连接，在窗口输入经现场核实的 Scene 区域名、物体名称或地标名，点击「开始实机导航」。不需按住 HOLD。输入的名称直接交给 `navigate_landmark`，Pilot 使用离线配置，不做开放式自然语言理解。不要用未经核实的「栅格测试点」做实机试走。平移上限 0.25 m/s，横移上限 0.15 m/s，转向上限 0.30 rad/s，手臂关闭。实机导航不设总时限。
+
+点 STOP 或关闭窗口会中止本轮运控。网络异常时 NX 本地检查心跳，过期即禁止下发，运行中的任务请求零速度和取消。保留 SDK 看门狗。软件停车依赖设备状态，现场须能独立急停。启动器仍在且板端感知存活时，连接恢复后重新建立只读服务。旧目标不重放。恢复实机需再次结束只读启动并显式启动实机模式。板端重启、感知退出或启动中断时，先核实设备和遗留容器状态。
+
+板端日志在两块板的 `~/.local/state/g1/`，每项保留当前文件及 3 个备份，每个最多约 8 MiB。笔记本会话日志在 `logs/unified-*/`，目标状态见 `navigation.log`。停止核心后如需结束机载感知，先确认下列容器属于本次任务。
+
+```bash
+source cad_teb/scripts/wifi.sh
+ssh -F "$G1_WIFI_SSH" "$RK_HOST" docker stop -t 5 g1_nav_integrated g1_p0_retry
+ssh -F "$G1_WIFI_SSH" "$NX_HOST" docker stop -t 5 g1_p0_depth
+```
+
+本机已部署。重建前先停止本轮验证，并确认 NX 上有 `d435i-webstream:humble` 和 `~/unitree_sdk2`，笔记本已经生成示例的 Python 和 ROS 接口。运行 `bash cad_teb/scripts/nx-install.sh` 将源码同步到 NX 的 `~/.local/share/robonix-g1/core` 并构建。无需重刷系统。日志位于笔记本 `logs/unified-*/` 及 NX 的 `~/.local/share/robonix-g1/core/src/examples/robot-unitree-g1/rbnx-boot/logs/`。
+
+## 旧版笔记本运行 Robonix，NX 仅执行 SDK
+
+从上面的示例目录执行。笔记本和 NX 接入同一个 Wi-Fi，NX 的 eth0 和 RK 接机载交换机。默认从笔记本连接 NX 的 192.168.101.148，通过 SSH 跳转到 RK 有线地址 192.168.123.200。RK 不需要连接 Wi-Fi。NX 无线地址改变时设置 `NX_WIFI_IP`。仅在需要直连 RK 无线地址时设置 `RK_WIFI_IP`。SSH 要能免密连接，设备密钥按两台板的有线地址校验。确保两端时钟同步，NX 已安装 `~/unitree_sdk2`。首次运行自动编译 NX 程序，改过 SDK 或 C++ 后请在停止状态执行 `bash cad_teb/scripts/nx-build.sh`。
+
+板端相机采集和有线 CAD 仍按 15 FPS 运行。NX 模式下，发往笔记本的 RGB 和深度预览各限到约 2 FPS，动态点云预览约 1 FPS。启动器先读取 50 帧 SDK 状态，关闭只读连接，等 Scene 和语义导航启动后重新检查定位，再建立正式连接。这期间里程计暂时中断是预期行为。
+
+**当前验证限制**　现场曾在显示 ready 约 43 秒后触发心跳超时，手动待命与实机停车尚未验收。ready 仅表示当前连接已收到数据。出现断联时保持只读，排除无线抖动后再复测。
+
+先做无线只读验收。
+
+```bash
+bash start.sh --cad-teb --wifi --nx-check --no-motion
+```
+
+在 RViz2 等待红色扫描，用 2D Pose Estimate 按真实位置和朝向对齐墙面。启动检查要求连续五次定位置信度达到 0.90。等待终端出现 `NX check ready, odometry received`。确认 Scene、mapping、cad_teb、semantic_navigation 正常，底盘有 /g1_standby/odom 反馈，手臂日志显示 actions=disabled。仅需地图和语义预览时，去掉 --nx-check。
+
+需要手动待命时，在已停止上一轮服务且板端临时容器已退出的情况下执行以下命令。
+
+```bash
+bash start.sh --cad-teb --wifi --nx-manual
+```
+
+确认定位、站立、清场和独立遥控急停后，按提示输入 `MANUAL`。等待终端出现 `NX manual ready, odometry received`。启动只接通手动短距移动和手臂预设。前后、侧向、转向上限分别为 0.25 m/s、0.15 m/s、0.30 rad/s，单次移动 0.1 至 1 秒。语义导航只做路径预览。请勿直接用无参数的 start.sh 代替上述命令。
+
+若仅重启笔记本服务，确认 RK 定位、CAD、TEB 和 NX 相机都仍在运行后，可追加 `--reuse-sensors`，沿用本轮定位。用 Ctrl+C 结束前台启动，检查板端临时容器是否退出。日志见 `logs/unified-*/`、`rbnx-boot/logs/` 和 `packages/g1_chassis/rbnx-build/data/sdk-daemon.log`。
+
+NX 等待笔记本心跳超时 250 ms 后关闭连接，底盘进程另有 300 ms 看门狗。运动中断联会请求停车，以上时间不代表实机停稳时间。失联后用现场急停确认安全，再检查状态并重新启动。已经被 G1 接受的手臂预设可能继续执行，禁止自动重发。没有独立急停时只做只读验收。
 
 ## 启动前检查
 
@@ -67,7 +165,7 @@ bash cad_teb/scripts/manual.sh --auto
 
 两种实机模式都要等底盘和双臂静止后，再在启动终端按 Ctrl+C，关闭 RViz2。无运控预览可直接按 Ctrl+C 并关闭 RViz2。
 
-板端测试约 30 分钟后自动结束。退出终端后重新执行启动前检查。若确认遗留的是本次测试容器，且运控已经停止，可单独清理仍在运行的容器。
+板端感知需手动结束。退出终端后重新执行启动前检查。若确认遗留的是本次测试容器，且运控已经停止，可单独清理仍在运行的容器。
 
 ```bash
 ssh orangepi@192.168.123.200 'docker stop g1_p0_retry g1_nav_integrated'

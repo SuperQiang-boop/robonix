@@ -86,3 +86,11 @@ Actions are disabled unless both gates are set:
 
 The provider also needs `network_interface`, normally wired from
 `G1_NETWORK_INTERFACE`.
+
+### Wireless G1
+
+Use the [NX startup guide](../../cad_teb/README.zh-CN.md). With
+`nx_link: true`, the primitive uses `G1_IPC_SOCKET.arm` and never starts
+the laptop helper. The launcher sets `G1_NX_MODE` and requests
+`G1_NX_CONFIRM` only for manual use. A lost response leaves the outcome
+unknown. The robot can finish an accepted preset after link loss.

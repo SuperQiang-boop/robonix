@@ -1,3 +1,4 @@
 /rbnx-build/
 /logs/
 __pycache__/
+!/scripts/env.sh

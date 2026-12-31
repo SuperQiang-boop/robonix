@@ -1,10 +1,13 @@
 #!/bin/bash
 set -eo pipefail
 cd "$(dirname "$0")/../.."
+cad_dir=$PWD/cad_teb
+source cad_teb/scripts/board-job.sh
 rk=${RK_HOST:-orangepi@192.168.123.200}
-remote=(ssh -o BatchMode=yes -o ConnectTimeout=5 "$rk")
+remote=(ssh ${G1_WIFI_SSH:+-F "$G1_WIFI_SSH"} -o BatchMode=yes -o ConnectTimeout=5 "$rk")
 case "${1:-live}" in
     live) domain=87; limit= ;;
+    nx-auto) domain=87; limit="env G1_CAD_AUTO=1 G1_ONBOARD_CHECK=1" ;;
     auto) domain=87; limit="env G1_CAD_AUTO=1" ;;
     fixture) domain=89; limit='timeout -k 3 80' ;;
     *) exit 2 ;;
@@ -19,4 +22,4 @@ if ! "${remote[@]}" docker exec "$container" test -r /tmp/g1_idl/install/local_s
     fi
 fi
 tar cf - cad_teb/{grid_plan.py,preview.py,control/planning.py,control/steering.py,control/stop_marker.py,scripts/rk-preview.sh} -C pcb_map/grids_2d 5l_lab/map.{pgm,yaml} -C "$PWD/../../system/scene" scene_service/geometry.py |
-    "${remote[@]}" "docker exec -i -e ROS_DOMAIN_ID=$domain $container bash -c 'set -e; mkdir -p /tmp/preview$domain; cd /tmp/preview$domain; tar xf -; $limit bash cad_teb/scripts/rk-preview.sh'"
+    board_job "$rk" planner "docker exec -i -e ROS_DOMAIN_ID=$domain $container bash -c 'set -e; mkdir -p /tmp/preview$domain; cd /tmp/preview$domain; tar xf -; $limit bash cad_teb/scripts/rk-preview.sh'"

@@ -2,6 +2,8 @@
 # Unitree G1 deployment — boot entry point.
 #
 # Usage:
+#   bash start.sh --cad-teb --wifi --laptop --no-motion  # Laptop Robonix, NX SDK, RK planner
+#   bash start.sh --cad-teb --wifi --nx-core --no-motion  # NX core, laptop Scene
 #   bash start.sh --cad-teb       # 5l_lab, planning only, no motor providers
 #   bash start.sh                  # boot with full manifest
 #   bash start.sh --no-motion      # boot without motion (first-time safety)

@@ -394,3 +394,13 @@ TEST_CASE("stop retry spacing includes time spent waiting for velocity failure",
   REQUIRE(core.CheckWatchdog(1'400'000'000ULL));
   REQUIRE(client.stop_calls == 2);
 }
+
+TEST_CASE("Losing the NX peer requests a stop after movement", "[ipc]") {
+  FakeLocoClient client;
+  DaemonCore core(MotionConfig(), client);
+  core.Handle(VelocityCommand(0.1F, 0, 0), 1'000'000'000ULL);
+  REQUIRE(client.velocity_calls == 1);
+  core.OnDisconnect();
+  REQUIRE(client.stop_calls == 1);
+  REQUIRE_FALSE(core.stop_unconfirmed());
+}
