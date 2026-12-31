@@ -50,6 +50,8 @@ class Drive:
         self.epoch = 0
         self.markers = node.create_publisher(MarkerArray, '/cad_teb/scan_stop', 1)
         self.onboard = self.pulse == PULSE
+        self.limits = ((AUTO_LINEAR, AUTO_LATERAL, AUTO_PIVOT) if os.getenv('G1_LAPTOP_PROXY') == '1'
+                       else (.25, .15, .30))
         self.topic = os.environ['G1_NAV_TOPIC'] if self.onboard else '/g1_manual/limited_twist'
         self.pub = node.create_publisher(Twist, self.topic, 1)
         if not self.onboard:
@@ -180,7 +182,7 @@ class Drive:
             self.run = run
             self.last_mode = None
             self.future = None
-            self.last = self.started = time.monotonic()
+            self.last = time.monotonic()
             self.moving = False
             return True
 
@@ -214,7 +216,7 @@ class Drive:
         if not self.run:
             return
         reason = self.interlock(running=True)
-        if reason or now-self.last > .23 or now-self.started > 36:
+        if reason or now-self.last > .23:
             self.abort(reason or 'planner timeout')
             return
         if self.future:
@@ -235,7 +237,8 @@ class Drive:
                 wall = time.time()
                 x, y, w = command(packet, self.run, wall)
                 if self.onboard:
-                    scale = max(1., math.hypot(x, y)/.25, abs(y)/.15, abs(w)/.30)
+                    linear, lateral, angular = self.limits
+                    scale = max(1., math.hypot(x, y)/linear, abs(y)/lateral, abs(w)/angular)
                     x, y, w = x/scale, y/scale, w/scale
                 self.moving = True
                 if self.late or x == y == w == 0:

@@ -19,6 +19,21 @@ def pose(x):
 
 
 class Planning(unittest.TestCase):
+    def test_small_commands_detect_stall(self):
+        cmd = (.025, 0., -.179)
+        a = Approach(pose(0), pose(1.42), Mock())
+        for t in (0., 1., 1.9):
+            self.assertEqual(a.update(pose(0), [2.]*384, cmd, t, t, t), cmd)
+        self.assertEqual(a.update(pose(.004), [2.]*384, cmd, 2., 2., 2.), 'TEB 小速度未起步')
+
+    def test_small_commands_preserve_progress_and_final_approach(self):
+        cmd = (.025, 0., 0.)
+        for goal, step in ((1.42, .025), (.32, 0.)):
+            a = Approach(pose(0), pose(goal), Mock())
+            for t in range(5):
+                self.assertEqual(a.update(pose(step*t), [2.]*384, cmd, t, t, t), cmd)
+            self.assertIsNone(a.replan_at)
+
     def test_timing(self):
         stats = Timing()
         for t in (1., 1.25, 2.):
@@ -31,7 +46,7 @@ class Planning(unittest.TestCase):
     def test_region_confirmation_across_former_deadline(self):
         from preview import Preview, TEB, Twist
 
-        node = Mock(state='RUNNING', pending=None, live=True, started=0., report_at=34.65,
+        node = Mock(state='RUNNING', pending=None, live=True, retry_at=None, started=0., report_at=34.65,
                     log_at=0., run_id='test', path_outputs=2, data={})
         node.count_publishers.return_value = 1
         node.drive.side_effect = lambda *args: Preview.drive(node, *args)
@@ -257,6 +272,71 @@ class Planning(unittest.TestCase):
 
 @unittest.skipIf(Drive is None, 'source scripts/env.sh for ROS tests')
 class Interlock(unittest.TestCase):
+    def running(self):
+        from preview import Preview
+        node = Mock(state='RUNNING', pending=None, live=True, run_id='r', retry_at=None, retries=0)
+        odom = Mock()
+        odom.pose.pose = pose(.02)
+        node.data = {'/baselink2map': (0., odom), '/cad_scan_fusion': (0., Mock(ranges=[2.]*384))}
+        node.approach = Approach(pose(0.), pose(1.), Mock())
+        node.valid.return_value = True
+        node.stop.call_async.return_value.done.return_value = True
+        node.stop.call_async.return_value.result.return_value.success = True
+        node.finish.side_effect = lambda *args: Preview.finish(node, *args)
+        node.replan.side_effect = lambda: Preview.replan(node)
+        return node
+
+    def test_three_retries_share_one_run_and_require_stop_ack(self):
+        from preview import Preview
+        node = self.running()
+        with patch('preview.time.monotonic') as clock:
+            for i, reason in enumerate(('TEB 小速度未起步', 'no TEB output', 'TEB output stale')):
+                clock.return_value = float(i)
+                node.finish(reason)
+                self.assertIn(f'{i+1}/3', node.detail)
+                Preview.monitor(node)
+                self.assertEqual(node.plan.call_count, i)
+                clock.return_value += .65
+                Preview.monitor(node)
+                self.assertEqual(node.plan.call_count, i+1)
+                self.assertEqual(node.run_id, 'r')
+                self.assertEqual(node.state, 'RUNNING')
+            node.finish('no path')
+            Preview.monitor(node)
+            self.assertEqual(node.state, 'FAILED')
+            self.assertIn('no path', node.detail)
+            self.assertEqual(node.plan.call_count, 3)
+
+    def test_retry_cancel_before_or_after_ack(self):
+        from preview import Preview
+        for ack in (False, True):
+            node = self.running()
+            node.finish('no TEB output')
+            if ack:
+                Preview.monitor(node)
+            self.assertTrue(Preview.cancel(node, Mock(run_id='r'), Mock()).accepted)
+            Preview.monitor(node)
+            self.assertEqual(node.state, 'CANCELED')
+            node.stop.call_async.assert_called_once()
+            node.plan.assert_not_called()
+
+    def test_retry_fails_closed(self):
+        from preview import Preview
+        for failure in ('scan', 'localization', 'ack', 'STOP heartbeat expired', 'turning'):
+            node = self.running()
+            node.approach.steering.turning = failure == 'turning'
+            node.finish(failure if failure.startswith('STOP') else 'TEB output stale')
+            if failure == 'scan':
+                node.data['/cad_scan_fusion'][1].ranges[0] = .3
+            elif failure == 'localization':
+                node.valid.return_value = False
+            elif failure == 'ack':
+                node.pending.result.return_value.success = False
+            Preview.monitor(node)
+            Preview.monitor(node)
+            self.assertEqual(node.state, 'FAILED', failure)
+            node.plan.assert_not_called()
+
     def test_replan_replaces_path_and_discards_old_twist(self):
         from geometry_msgs.msg import Pose, Twist
         from nav_msgs.msg import Odometry
@@ -302,6 +382,24 @@ class Interlock(unittest.TestCase):
         self.assertEqual(command(dict(data, age=.94), 'a', 10.05)[0], .12)
         self.assertEqual(command(dict(data, age=.96), 'a', 10.05)[0], 0.)
         self.assertEqual(command(dict(data, age=1.), 'a', 10.)[0], 0.)
+
+    def test_laptop_and_legacy_onboard_limits(self):
+        from control.nx_guard import PULSE
+        for proxy, scale in [('1', 1.), ('0', .5)]:
+            with patch.dict('os.environ', G1_LAPTOP_PROXY=proxy, G1_NAV_TOPIC='/test'):
+                d = Drive(Mock(), {'navigate/status': Mock(), 'navigate/cancel': Mock()}, PULSE)
+            d.interlock = Mock(return_value='')
+            self.assertTrue(d.start('a', 0))
+            d.tick()
+            for velocity in ((.5, 0., 0.), (.4, .3, 0.), (0., 0., -.6)):
+                reply = d.future.result.return_value
+                reply.state = 'RUNNING'
+                reply.detail = json.dumps(dict(run='a', velocity=velocity, age=.1, stamp=10.))
+                with patch('control.drive.time.time', return_value=10.01):
+                    d.tick()
+                cmd = d.pub.publish.call_args.args[0]
+                self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z),
+                                 tuple(v * scale for v in velocity))
 
     def test_timeout_pause_and_resume(self):
         from unittest.mock import patch

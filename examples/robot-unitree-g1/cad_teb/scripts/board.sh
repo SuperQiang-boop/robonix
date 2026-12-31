@@ -7,7 +7,11 @@ rk=${RK_HOST:-orangepi@192.168.123.200}
 remote=(ssh ${G1_WIFI_SSH:+-F "$G1_WIFI_SSH"} -o BatchMode=yes -o ConnectTimeout=5 "$rk")
 case "${1:-live}" in
     live) domain=87; limit= ;;
-    nx-auto) domain=87; limit="env G1_CAD_AUTO=1 G1_ONBOARD_CHECK=1" ;;
+    nx-auto)
+        domain=87
+        limit="env G1_CAD_AUTO=1 G1_ONBOARD_CHECK=1"
+        if [[ ${G1_LAPTOP:-} == 1 ]]; then limit+=" G1_LAPTOP=1"; fi
+        ;;
     auto) domain=87; limit="env G1_CAD_AUTO=1" ;;
     fixture) domain=89; limit='timeout -k 3 80' ;;
     *) exit 2 ;;

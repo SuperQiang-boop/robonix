@@ -151,7 +151,18 @@ class Bridge:
                 if region:
                     metadata.append(('g1-region', region))
             try:
-                return self.clients[key](request, timeout=5 if key == 'navigate' else 1, metadata=metadata)
+                if key == 'navigate' and context is not None:
+                    remaining = context.time_remaining()
+                    if not context.is_active() or (remaining is not None and remaining <= 0):
+                        return reply(detail='navigation request expired')
+                    timeout = min(5., remaining) if remaining is not None else 5.
+                    call = self.clients[key].future(request, timeout=timeout, metadata=metadata)
+                    if not context.add_callback(call.cancel):
+                        call.cancel()
+                    return call.result()
+                return self.clients[key](request, timeout=1, metadata=metadata)
+            except grpc.FutureCancelledError:
+                return reply(detail='navigation request cancelled')
             except grpc.RpcError as exc:
                 return reply(detail=f'NX unavailable ({exc.code().name}), check status before retrying')
         drive = self.drive

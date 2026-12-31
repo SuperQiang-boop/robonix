@@ -5,7 +5,7 @@ source /tmp/g1_idl/install/local_setup.bash
 export PYTHONPATH="$PWD:$PYTHONPATH"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 max_x=0.25
-if [[ ${G1_CAD_AUTO:-0} == 1 && ${G1_ONBOARD_CHECK:-0} != 1 ]]; then max_x=0.50; fi
+if [[ ${G1_CAD_AUTO:-0} == 1 && ( ${G1_ONBOARD_CHECK:-0} != 1 || ${G1_LAPTOP:-0} == 1 ) ]]; then max_x=0.50; fi
 # The vendor file targets teb_polar_node, not the remapped teb_check instance.
 "$(ros2 pkg prefix teb_polar)/lib/teb_polar/teb_node_monitor" --ros-args \
     -r __node:=teb_check -p global_frame:=map -p base_frame:=base_link -p mode:=manual \

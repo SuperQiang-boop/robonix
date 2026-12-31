@@ -47,6 +47,7 @@ class Approach:
         self.goal = goal
         self.region = region
         self.corrections = 0
+        self.low_speed_start = None
         self.end = False
         self.diagnostic = ''
         self.previous = start
@@ -83,8 +84,8 @@ class Approach:
                 return self.route[k], remaining, k == last
         return None
 
-    def update(self, pose, ranges, cmd, now, pose_at, cmd_at):
-        p, g = pose.position, self.goal.position
+    def check_pose_and_scan(self, pose, ranges):
+        p = pose.position
         prev = self.previous
         if (math.hypot(p.x-prev.position.x, p.y-prev.position.y) > .22 or
                 abs(wrap(yaw(pose.orientation)-yaw(prev.orientation))) > math.radians(20)):
@@ -95,6 +96,13 @@ class Approach:
         xy = (p.x, p.y)
         if not self.grid.clear_segment((prev.position.x, prev.position.y), xy):
             return f'static corridor blocked: measured segment to ({p.x:.3f},{p.y:.3f})'
+
+    def update(self, pose, ranges, cmd, now, pose_at, cmd_at):
+        reason = self.check_pose_and_scan(pose, ranges)
+        if reason:
+            return reason
+        p, g = pose.position, self.goal.position
+        xy = (p.x, p.y)
         turning = self.steering.turning
         if not all(math.isfinite(x) for x in cmd):
             return 'invalid command'
@@ -179,6 +187,17 @@ class Approach:
             self.replan_at = self.steering.settle
             return 0., 0., 0.
         x, y, w = output
+        # Replan a stalled approach without amplifying a deliberate TEB slowdown.
+        if distance > .40 and 0 < math.hypot(x, y) <= .05 and abs(w) < .25:
+            if self.low_speed_start is None:
+                self.low_speed_start = pose_at, xy, heading
+            since, origin, initial = self.low_speed_start
+            if math.dist(xy, origin) >= .02 or abs(wrap(heading-initial)) >= math.radians(5):
+                self.low_speed_start = pose_at, xy, heading
+            elif pose_at-since >= 2.:
+                return 'TEB 小速度未起步'
+        else:
+            self.low_speed_start = None
         a, b = xy
         for _ in range(math.ceil(TEB_MAX_AGE_S / .1)):
             c, s = math.cos(heading), math.sin(heading)

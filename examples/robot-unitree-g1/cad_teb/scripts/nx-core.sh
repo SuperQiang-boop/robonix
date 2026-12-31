@@ -18,36 +18,42 @@ owner=${G1_SESSION:?}
 [[ $owner =~ ^[0-9a-f]{32}$ ]] || exit 2
 stop_owned="id=\$(docker ps -q --filter name=^/g1-robonix-core$ --filter label=g1.session=$owner); if test -n \"\$id\"; then docker stop -t 10 \"\$id\"; fi"
 cleanup() {
-    if [[ -n ${panel:-} ]]; then kill "$panel" 2>/dev/null || true; fi
+    if [[ -n ${panel:-} ]]; then kill "$panel" 2>/dev/null || true; wait "$panel" || true; fi
     if [[ -n ${client:-} ]]; then kill "$client" 2>/dev/null || true; wait "$client" || true; fi
     if [[ -n ${scene:-} ]]; then kill -INT "$scene" 2>/dev/null || true; wait "$scene" || true; fi
-    if [[ -n ${core:-} ]]; then
-        "${remote[@]}" "$NX_HOST" "$stop_owned" || true
-        wait "$core" || true
-    fi
+    "${remote[@]}" "$NX_HOST" "$stop_owned" || true
+    if [[ -n ${core:-} ]]; then wait "$core" || true; fi
     "${remote[@]}" -O exit "$NX_HOST" || true
     rmdir "$tmp" || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-port=50051
-files=(nx.xml core.yaml soma.yaml g1.urdf)
-copy='cp cad_teb/rbnx-build/core.yaml .'
-if [[ ${G1_LAPTOP:-} == 1 ]]; then
-    port=50189
-    files=(nx.xml)
-    copy=:
-fi
-"${remote[@]}" -o ExitOnForwardFailure=yes -M -fN -L "127.0.0.1:$port:127.0.0.1:$port" "$NX_HOST"
-"${remote[@]}" "$NX_HOST" "$stop_owned"
-tar -C cad_teb/rbnx-build -czf - "${files[@]}" |
-    "${remote[@]}" "$NX_HOST" "set -e; cd $root; ! docker inspect g1-robonix-core >/dev/null 2>&1 || exit 1; tar xzf - -C cad_teb/rbnx-build; $copy"
-token=
-if [[ ${G1_LAPTOP:-} == 1 && ${G1_NX_CONFIRM:-} == AUTO ]]; then
-    token=$(/usr/bin/python3 -c 'import yaml; print(yaml.safe_load(open(".g1-boot-cad-teb.yaml"))["service"][1]["config"]["semantic_token"])')
-fi
-"${remote[@]}" "$NX_HOST" 'cd ~/.local/share/robonix-g1/core && exec bash src/examples/robot-unitree-g1/cad_teb/scripts/nx-run.sh' "$owner" "${G1_NX_CONFIRM:-check}" "${G1_LAPTOP:-0}" <<<"$token" >"$log/nx.log" 2>&1 &
-core=$!
+nxlog=$log/nx.log
+start_proxy() {
+    "${remote[@]}" "$NX_HOST" "$stop_owned" || return 1
+    port=50051
+    files=(nx.xml core.yaml soma.yaml g1.urdf)
+    copy='cp cad_teb/rbnx-build/core.yaml .'
+    if [[ ${G1_LAPTOP:-} == 1 ]]; then
+        port=50189
+        files=(nx.xml)
+        if [[ ${G1_NX_CONFIRM:-} == AUTO ]]; then
+            tar czf - cad_teb/control/{nx_navigation,drive,steering,nx_guard}.py |
+                "${remote[@]}" "$NX_HOST" "cd ~/.local/share/robonix-g1/core && flock -n ../control.lock tar xzf - -C src/examples/robot-unitree-g1" || return 1
+        fi
+        copy=:
+    fi
+    "${remote[@]}" -o ExitOnForwardFailure=yes -M -fN -L "127.0.0.1:$port:127.0.0.1:$port" "$NX_HOST" || return 1
+    tar -C cad_teb/rbnx-build -czf - "${files[@]}" |
+        "${remote[@]}" "$NX_HOST" "set -e; cd $root; ! docker inspect g1-robonix-core >/dev/null 2>&1 || exit 1; tar xzf - -C cad_teb/rbnx-build; $copy" || return 1
+    token=
+    if [[ ${G1_LAPTOP:-} == 1 && ${G1_NX_CONFIRM:-} == AUTO ]]; then
+        token=$(/usr/bin/python3 -c 'import yaml; print(yaml.safe_load(open(".g1-boot-cad-teb.yaml"))["service"][1]["config"]["semantic_token"])') || return 1
+    fi
+    "${remote[@]}" "$NX_HOST" 'cd ~/.local/share/robonix-g1/core && exec bash src/examples/robot-unitree-g1/cad_teb/scripts/nx-run.sh' "$owner" "${G1_NX_CONFIRM:-check}" "${G1_LAPTOP:-0}" <<<"$token" >"$nxlog" 2>&1 &
+    core=$!
+}
+start_proxy
 wait_up() {
     echo "正在启动 $3，日志见 $2"
     for i in {1..240}; do
@@ -110,6 +116,10 @@ else
     (source cad_teb/scripts/env.sh; /usr/bin/python3 nx_forward.py scene; /usr/bin/python3 verify.py pose)
 fi
 if [[ ${G1_NX_CONFIRM:-} == AUTO ]]; then
+    if [[ ${G1_LAPTOP:-} == 1 ]]; then
+        source cad_teb/scripts/nx-motion.sh
+        exit
+    fi
     (source cad_teb/scripts/env.sh; exec /usr/bin/python3 -u control/nx_guard.py) >"$log/navigation.log" 2>&1 &
     panel=$!
     echo 'Robonix + NX · 等待 STOP 窗口心跳，实机底盘模式'

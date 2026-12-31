@@ -114,7 +114,11 @@ fi
 localization &
 loc=$!
 sleep 15
-kill -0 "$loc"
+if ! kill -0 "$loc" 2>/dev/null; then
+    echo "定位启动进程已退出，请检查是否重复启动。日志见 $log/restart-nodes.log" >&2
+    tail -n 8 restart-nodes.log >&2
+    exit 1
+fi
 perception &
 cad=$!
 wait -n "$cad" "$loc" ${cam:+"$cam"}

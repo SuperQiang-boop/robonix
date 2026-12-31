@@ -23,6 +23,33 @@ class BridgeTests(unittest.TestCase):
             self.bridge.open()
         self.addCleanup(self.bridge.close)
 
+    def test_locked_or_replaced_stop_panel_rejects_dispatch(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        with patch.dict(sys.modules, g1_chassis=Mock()):
+            from control import nx_navigation as nx
+        ctx = Mock()
+        with tempfile.TemporaryDirectory() as root, patch.object(nx, 'bridge', token='valid') as proxy, \
+                patch.object(nx, 'PULSE', Path(root)/'pulse'), patch.object(nx, 'REQUEST', Path(root)/'request'), \
+                patch.object(nx.Navigation, 'Navigate') as dispatch:
+            proxy.drive.run = ''
+            handler = nx.GuardedNavigation()
+            ctx.invocation_metadata.return_value = [('g1-semantic', 'valid')]
+            self.assertFalse(handler.Navigate(Mock(), ctx).accepted)
+            ready = nx.PULSE.with_suffix('.ready')
+            ready.write_text('a'*32)
+            ctx.invocation_metadata.return_value = []
+            self.assertFalse(handler.Navigate(Mock(), ctx).accepted)
+            self.assertFalse(nx.REQUEST.exists())
+            ctx.invocation_metadata.return_value = [('g1-semantic', 'valid')]
+            with patch.object(nx, 'fresh', side_effect=lambda *a, **kw: ready.write_text('b'*32)):
+                self.assertFalse(handler.Navigate(Mock(), ctx).accepted)
+            dispatch.assert_not_called()
+            with patch.object(nx, 'fresh', return_value=True):
+                handler.Navigate(Mock(), ctx)
+            dispatch.assert_called_once()
+
     def test_laptop_requires_semantic_token_and_forwards_polygon(self):
         import bridge
         proxy = bridge.Bridge()
@@ -32,15 +59,21 @@ class BridgeTests(unittest.TestCase):
         proxy.clients['navigate'] = Mock()
         handler = bridge.Navigation()
         context = Mock()
+        context.time_remaining.return_value = 2.
         context.invocation_metadata.return_value = []
         request = Mock()
         with patch.object(bridge, 'bridge', proxy):
             self.assertFalse(handler.Navigate(request, context).accepted)
-            proxy.clients['navigate'].assert_not_called()
+            proxy.clients['navigate'].future.assert_not_called()
             metadata = [('g1-semantic', 'session'), ('g1-region', '[[0,0],[0,1],[1,0]]')]
             context.invocation_metadata.return_value = metadata
             handler.Navigate(request, context)
-            proxy.clients['navigate'].assert_called_once_with(request, timeout=5, metadata=metadata)
+            call = proxy.clients['navigate'].future
+            call.assert_called_once_with(request, timeout=2., metadata=metadata)
+            context.add_callback.assert_called_once_with(call.return_value.cancel)
+            context.is_active.return_value = False
+            self.assertFalse(handler.Navigate(request, context).accepted)
+            self.assertEqual(call.call_count, 1)
 
     def test_status_cancel_and_next_run(self):
         drive = self.bridge.drive

@@ -28,6 +28,8 @@ from grid_plan import Grid, PLANNING_RADIUS_M
 
 ROOT = '/robonix/service/navigation/navigate'
 TEB = '/teb_check/'
+MAX_RETRIES = 3
+RETRYABLE = {'no TEB output', 'TEB output stale', 'TEB 小速度未起步', 'no path'}
 
 
 def route_message(start, goal, points, stamp):
@@ -164,6 +166,8 @@ class Preview(Node):
                             or not point_in_polygon(*dest, region)):
                         raise ValueError('invalid region for goal')
                 count = self.plan(goal, region)
+                self.retries = 0
+                self.retry_at = None
                 self.log_at = 0.
                 self.stats = Timing()
                 self.started = self.report_at = time.monotonic()
@@ -187,14 +191,27 @@ class Preview(Node):
         return res
 
     def finish(self, reason, terminal='FAILED'):
+        stopped = self.live and self.retry_at is not None and self.pending is None
+        self.retry_at = None
+        if self.live and terminal == 'FAILED' and reason in RETRYABLE and not self.approach.steering.turning:
+            if self.retries < MAX_RETRIES:
+                self.retries += 1
+                self.retry_at = time.monotonic() + .6
+                reason = f'{reason}，停车重新规划 {self.retries}/{MAX_RETRIES}'
+            else:
+                reason = f'重试 {self.retries} 次后仍失败：{reason}'
         self.terminal = terminal
-        self.get_logger().info(f'{self.run_id} {terminal} {reason} {self.stats.report()}')
         self.detail = reason
-        self.pending = self.stop.call_async(Trigger.Request())
-        self.cancel_at = time.monotonic()
+        self.get_logger().info(f'{self.run_id} {self.state if self.retry_at else terminal} {reason} {self.stats.report()}')
+        if stopped:
+            self.state = terminal
+        elif self.pending is None:
+            self.pending = self.stop.call_async(Trigger.Request())
+            self.cancel_at = time.monotonic()
 
     def cancel(self, req, res):
-        if self.state == 'RUNNING' and not self.pending and req.run_id in ('', self.run_id):
+        if (self.state == 'RUNNING' and (not self.pending or self.retry_at is not None)
+                and req.run_id in ('', self.run_id)):
             self.finish('cancel requested', 'CANCELED')
             res.accepted, res.detail = True, self.detail
         else:
@@ -205,18 +222,33 @@ class Preview(Node):
         if self.state != 'RUNNING':
             return
         now = time.monotonic()
+        if self.live and self.retry_at is not None:
+            if not self.valid():
+                self.finish('navigation input lost')
+                return
+            reason = self.approach.check_pose_and_scan(
+                self.data['/baselink2map'][1].pose.pose, self.data['/cad_scan_fusion'][1].ranges)
+            if reason:
+                self.finish(reason)
+                return
         if self.pending:
             if self.pending.done():
                 try:
                     if self.pending.result().success and now-self.cancel_at < 1:
-                        self.state = self.terminal
                         self.pending = None
+                        if self.retry_at is None:
+                            self.state = self.terminal
                         return
                 except Exception as exc:
                     self.get_logger().error(str(exc))
             elif now-self.cancel_at < 1:
                 return
             self.state, self.detail = 'FAILED', 'TEB cancel unconfirmed; locked'
+            return
+        if self.live and self.retry_at is not None:
+            if now >= self.retry_at:
+                self.retry_at = None
+                self.replan()
             return
         if now - self.report_at >= 1:
             sample = self.data.get(TEB+'cmd_vel')
@@ -248,6 +280,18 @@ class Preview(Node):
             self.finish('规划预览成功，未执行移动，未验证到达 ' + self.stats.report(), 'SUCCEEDED')
         else:
             self.detail = f'preview only vx={cmd[0]:.3f} wz={cmd[2]:.3f} {self.stats.report()}'
+
+    def replan(self):
+        old = self.approach
+        p = self.data['/baselink2map'][1].pose.pose.position
+        self.detail = '等待新路径的 TEB 输出'
+        try:
+            count = self.plan(old.goal, old.region, old.corrections)
+        except ValueError as exc:
+            self.finish('no path' if str(exc) == 'no path' else f'replan failed at ({p.x:.3f},{p.y:.3f}): {exc}')
+            return
+        self.get_logger().info(
+            f'{self.run_id} replan at ({p.x:.3f},{p.y:.3f}) {count} A* cells after {old.steering.mode}')
 
     def drive(self, now, at, cmd):
         pose_at, odom = self.data['/baselink2map']
@@ -282,16 +326,7 @@ class Preview(Node):
                 show_stop(self, self.markers, scan)
             return
         if self.approach.replan_at is not None and pose_at >= self.approach.replan_at:
-            p = odom.pose.pose.position
-            self.detail = '等待新路径的 TEB 输出'
-            try:
-                old = self.approach
-                count = self.plan(old.goal, old.region, old.corrections)
-            except ValueError as exc:
-                self.finish(f'replan failed at ({p.x:.3f},{p.y:.3f}): {exc}')
-                return
-            self.get_logger().info(
-                f'{self.run_id} replan at ({p.x:.3f},{p.y:.3f}) {count} A* cells after {steering.mode}')
+            self.replan()
             return
         if self.path_outputs < 2 and any(result):
             return
